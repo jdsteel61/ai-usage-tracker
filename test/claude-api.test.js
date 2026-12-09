@@ -704,6 +704,20 @@ test('merge: each window takes the newest observation; an unchanged reading keep
   assert.equal(mergeClaudeReadings([null, { ok: false }]), null);
 });
 
+test('merge: an expired session window is still shown but does not pin freshness', () => {
+  const now = T0 + 10 * HOUR;
+  const idleSession = win('session', 16, T0 - 6 * HOUR, { resetsAt: new Date(T0 - HOUR).toISOString() });
+  const stored = snapOf([idleSession, win('weekly', 0, T0 - 6 * HOUR, { resetsAt: new Date(now + HOUR).toISOString() })], T0 - 6 * HOUR);
+  const api = snapOf([win('weekly', 2, now - MIN, { resetsAt: new Date(now + HOUR).toISOString() })], now - MIN, { source: 'claude-api' });
+  const merged = mergeClaudeReadings([stored, api], now);
+  assert.deepEqual(merged.windows.map((w) => [w.kind, w.usedPercent]), [['session', 16], ['weekly', 2]]);
+  assert.equal(merged.fetchedAt, now - MIN);
+  assert.equal(merged.source, 'claude-api');
+  // Every window expired: fall back to the oldest one, so it reads as stale.
+  const oldWeekly = snapOf([win('weekly', 5, T0 - 2 * HOUR, { resetsAt: new Date(T0 - HOUR).toISOString() })], T0 - 2 * HOUR);
+  assert.equal(mergeClaudeReadings([snapOf([idleSession], T0 - 6 * HOUR), oldWeekly], now).fetchedAt, T0 - 6 * HOUR);
+});
+
 test('merge: commit-time reconciliation keeps newer stored windows over a late older result', () => {
   const stored = snapOf([win('session', 90, 2000)], 2000);
   const late = snapOf([win('session', 10, 1000)], 1000, { stale: true, lastError: { code: 'HTTP_429' } });

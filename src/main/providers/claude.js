@@ -11,13 +11,14 @@ const { usagePath } = require('../claudeStatusline');
 const { parseRetryAfter } = require('../claudeApiBudget');
 const { resolveCredentialFile } = require('../claudeCredentials');
 const { normalizeIdentity } = require('../claudeIdentity');
+const { refreshClaudeToken, needsRefresh } = require('../claudeRefresh');
 const { mergeClaudeReadings, staleLimit, LOCAL_STALE_MS, API_STALE_MS } = require('../claudeMerge');
 const { CLAUDE_LOCAL_NOTE, CLAUDE_API_NOTE, clampPercent, okSnapshot, errorSnapshot } = require('./model');
 
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 const PROFILE_URL = 'https://api.anthropic.com/api/oauth/profile';
 const USER_AGENT = 'ai-usage-tracker/1.5 (claude-usage-topup)';
-const API_TOPUP_AFTER_MS = 25 * 60_000;
+const API_TOPUP_AFTER_MS = 10 * 60_000;
 const API_TIMEOUT_MS = 15_000;
 const TOKEN_RE = /^[!-~]{1,4096}$/; // visible ASCII only: safe to place in a header
 const MAX_MODEL_WINDOWS = 6;
@@ -215,8 +216,15 @@ function readLocalClaude(deps, now) {
 async function topUpFromApi(deps, localAt) {
   const budget = deps.budget;
   const id = deps.profileId || 'claude';
-  const auth = readClaudeAuth(deps);
+  let auth = readClaudeAuth(deps);
   if (!auth || !auth.token) return errorSnapshot('claude', 'NO_AUTH', 'Claude sign-in needed: no saved login in this profile');
+  // Opt-in: renew an expired token (the refresh endpoint is separate from the
+  // usage endpoint, so it does not spend the usage rate budget).
+  if (deps.tokenRefresh && needsRefresh(deps.configDir, deps)) {
+    const renewed = await refreshClaudeToken(deps.configDir, deps);
+    if (renewed.ok) auth = readClaudeAuth(deps) || auth;
+    else if (renewed.code === 'NO_AUTH' || renewed.code === 'WRITE') return errorSnapshot('claude', 'NO_AUTH', renewed.message);
+  }
   const state = { credMtimeMs: auth.mtimeMs, localAt };
   const withRetry = (snap, retryAt) => (Number.isFinite(retryAt) ? { ...snap, error: { ...snap.error, retryAt } } : snap);
   const verdict = budget.check(id, state, { force: !!deps.force });
@@ -239,7 +247,7 @@ async function topUpFromApi(deps, localAt) {
   return snap;
 }
 
-/** `deps`: { configDir, profileId, apiTopUp, budget, force (manual refresh), previous (last stored reading),
+/** `deps`: { configDir, profileId, apiTopUp, tokenRefresh (opt-in OAuth renewal), budget, force (manual refresh), previous (last stored reading),
  * fetchImpl, now, signal, readFileSync, credentialFs, usagePath }. Session and
  * weekly each take the newest observation across local capture, the previous
  * reading, and a fresh API reading. A failed API call never replaces a good

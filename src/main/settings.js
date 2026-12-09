@@ -13,13 +13,16 @@ const MIN_INTERVAL_MINUTES = 1;
 const MAX_INTERVAL_MINUTES = 1440;
 
 const DEFAULTS = Object.freeze({
-  providers: { codex: true, claude: true, zai: true, grok: false, gemini: false, openrouter: false, muse: false },
+  // Legacy 'gemini' (AI Studio key-only check) was deprecated in favor of Antigravity.
+  providers: { codex: true, claude: true, zai: true, grok: false, openrouter: false, muse: false, antigravity: false },
   codexProfiles: [],
   claudeProfiles: [], // extra config directories; usage comes from local status-line caches
   claudeApiTopUp: {}, // { <profile id>: true } opt-in API top-up; absent means off
+  claudeRenewLogin: {}, // { <profile id>: true } opt-in: renew expired Claude login and save it
   claudeApiApproval: {}, // { <profile id>: canonical credentials path the user approved }
   usedProfileIds: [], // every added-profile id ever issued, so a removed id is never reused
   intervalMinutes: 5,
+  museAutoRefresh: true, // activity-gated tiny prompt, at most every 60 minutes; can be disabled
   percentMode: 'used', // 'used' | 'remaining'
   alwaysOnTop: true,
   launchAtLogin: false,
@@ -73,6 +76,11 @@ function sanitize(raw) {
       if (raw.claudeApiTopUp[id] === true) out.claudeApiTopUp = { ...out.claudeApiTopUp, [id]: true };
     }
   }
+  if (raw.claudeRenewLogin && typeof raw.claudeRenewLogin === 'object') {
+    for (const id of ['claude', ...out.claudeProfiles.map((p) => p.id)]) {
+      if (raw.claudeRenewLogin[id] === true) out.claudeRenewLogin = { ...out.claudeRenewLogin, [id]: true };
+    }
+  }
   if (raw.claudeApiApproval && typeof raw.claudeApiApproval === 'object') {
     for (const id of ['claude', ...out.claudeProfiles.map((p) => p.id)]) {
       const approved = raw.claudeApiApproval[id];
@@ -106,6 +114,7 @@ function sanitize(raw) {
   if (typeof raw.launchAtLogin === 'boolean') out.launchAtLogin = raw.launchAtLogin;
   if (['light', 'dark', 'system'].includes(raw.theme)) out.theme = raw.theme;
   if (typeof raw.clock24 === 'boolean') out.clock24 = raw.clock24;
+  if (typeof raw.museAutoRefresh === 'boolean') out.museAutoRefresh = raw.museAutoRefresh;
   if (raw.spikeAbsolutePoints !== undefined) out.spikeAbsolutePoints = clampNumber(raw.spikeAbsolutePoints, 1, 100, DEFAULTS.spikeAbsolutePoints);
   if (raw.spikeRelativePoints !== undefined) out.spikeRelativePoints = clampNumber(raw.spikeRelativePoints, 1, 100, DEFAULTS.spikeRelativePoints);
   if (raw.spikeRelativeMultiplier !== undefined) out.spikeRelativeMultiplier = clampNumber(raw.spikeRelativeMultiplier, 1, 100, DEFAULTS.spikeRelativeMultiplier);

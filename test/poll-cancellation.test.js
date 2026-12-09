@@ -11,7 +11,7 @@ const { Scheduler } = require('../src/main/scheduler');
 const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
 
 test('timeouts abort HTTP transport before retry starts for every network provider', async () => {
-  for (const id of ['zai', 'grok', 'gemini', 'openrouter']) {
+  for (const id of ['zai', 'grok', 'openrouter']) {
     let active = 0;
     let maximum = 0;
     let calls = 0;
@@ -45,7 +45,7 @@ test('external abort cancels transport and never retries', async () => {
 });
 
 test('late key lookup after cancellation never starts a HTTP request', async () => {
-  for (const id of ['zai', 'grok', 'gemini', 'openrouter']) {
+  for (const id of ['zai', 'grok', 'openrouter']) {
     const controller = new AbortController();
     let release;
     let requests = 0;

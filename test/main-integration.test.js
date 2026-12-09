@@ -64,7 +64,7 @@ function harness({ poll = async () => ({}), local = () => reading('claude', 10),
       }])),
     },
     './providers': { ...providers, pollAll: async (...args) => { pollCount++; return poll(...args); } },
-    './providers/claude': { fetchClaudeQuotas: async (deps) => local(deps),
+    './providers/claude': { API_TOPUP_AFTER_MS: 10 * 60_000, fetchClaudeQuotas: async (deps) => local(deps),
       verifyClaudeAccount: async (deps) => { verificationAttempts.push(deps); return verify(deps); } },
     './claudeIdentity': { readSavedIdentity: () => null },
     './claudeStatusline': { ...mainRequire('./claudeStatusline'),
@@ -99,9 +99,9 @@ function harness({ poll = async () => ({}), local = () => reading('claude', 10),
     tray = injected.tray; log = injected.log; scheduler = injected.scheduler;
     readingsPath = 'C:/fake/readings.json';
     globalThis.hooks = { registerIpc, configureClaudeWatcher, pollProvidersOnce, applyLoginItemSettings,
-      applyFreshReadings, updateTrayFromSnapshot, readClaudeAccount, refreshClaudeAccounts, purgeProfileData,
+      applyFreshReadings, updateTrayFromSnapshot, readClaudeAccount, refreshClaudeAccounts, purgeProfileData, museAutoRefreshDue,
       setBudget: (v) => { claudeBudget = v; }, getActiveAlerts: () => activeAlerts,
-      getDiagnostics: claudeDiagnostics,
+      getDiagnostics: claudeDiagnostics, getSnapshot: () => lastSnapshot,
       getMerged: () => lastMerged, setMerged: (v) => { lastMerged = v; } };`, context);
   return { ...context.hooks, settings, handles, timers, canonical, watchers, saves, gauges, tips, warnings, history, dialogs, captureChanges,
     credentialAttempts, verificationAttempts, loginChanges,
@@ -197,7 +197,7 @@ test('main: unknown profiles and demo mode cannot modify Claude capture', async 
 test('main: demo Settings cannot access credentials, query key providers, or change Windows startup', async () => {
   const app = harness({ demo: true, confirmResponse: 1 });
   app.registerIpc();
-  for (const provider of ['zai', 'grok', 'gemini', 'openrouter']) {
+  for (const provider of ['zai', 'grok', 'openrouter', 'gemini']) {
     assert.equal(await app.handles.get('provider:keyExists')({}, provider), false);
     for (const action of ['saveKey', 'testKey', 'removeKey']) {
       const result = await app.handles.get(`provider:${action}`)({}, provider, 'synthetic-demo-key');
@@ -541,4 +541,160 @@ test('settings: existing profile ids migrate into the retired list and survive r
   assert.deepEqual(sanitize({ usedProfileIds: ['evil', 42, 'claude-profile-ok'] }).usedProfileIds, ['claude-profile-ok']);
   assert.deepEqual(DEFAULTS.usedProfileIds, [], 'shared defaults are never mutated');
   assert.equal(DEFAULTS.providers.claude, true);
+});
+
+
+test('main: Claude completes while a slow network provider remains loading', async () => {
+  let release;
+  const app = harness({ poll: () => new Promise((resolve) => { release = resolve; }) });
+  const pending = app.pollProvidersOnce(new AbortController().signal);
+  assert.equal(app.getSnapshot().providers.find((p) => p.id === 'codex').loading, true);
+  await flush();
+  const mid = app.getSnapshot();
+  assert.equal(mid.providers.find((p) => p.id === 'claude').loading, false);
+  assert.equal(mid.providers.find((p) => p.id === 'claude').ok, true);
+  assert.equal(mid.refreshing, true);
+  release({ codex: reading('codex', 12) });
+  await pending;
+  assert.equal(app.getSnapshot().refreshing, false);
+  assert.equal(app.getSnapshot().providers.some((p) => p.loading), false);
+});
+
+
+test('main: automatic Muse prompts require recent usage increases, not first readings or resets', () => {
+  const app = harness();
+  const now = Date.now();
+  const baseline = reading('codex', 10, now - 1000);
+  const movement = { ...baseline, fetchedAt: now, windows: [{ ...baseline.windows[0], usedPercent: 11 }] };
+  app.applyFreshReadings({ codex: baseline });
+  assert.equal(app.museAutoRefreshDue(now), false);
+  app.applyFreshReadings({ codex: movement });
+  assert.equal(app.museAutoRefreshDue(now), true);
+  assert.equal(app.museAutoRefreshDue(now + 60 * 60_000 + 1000), false);
+  app.settings.patch({ museAutoRefresh: false });
+  assert.equal(app.museAutoRefreshDue(now), false);
+
+  const reset = harness();
+  reset.applyFreshReadings({ codex: baseline });
+  reset.applyFreshReadings({ codex: reading('codex', 12, now) });
+  assert.equal(reset.museAutoRefreshDue(now), false); // different reset boundary
+});
+
+test('main: Muse respects an hour between readings and waits for every exhausted quota to reset', () => {
+  const app = harness();
+  const now = Date.now();
+  const baseline = reading('codex', 10, now - 1000);
+  app.applyFreshReadings({ codex: baseline });
+  app.applyFreshReadings({ codex: { ...baseline, fetchedAt: now,
+    windows: [{ ...baseline.windows[0], usedPercent: 11 }] } });
+  const muse = reading('muse', 50, now - 30 * 60_000);
+  app.setMerged({ ...app.getMerged(), muse });
+  assert.equal(app.museAutoRefreshDue(now), false);
+  muse.fetchedAt = now - 61 * 60_000;
+  muse.windows = [
+    { kind: 'session', usedPercent: 100, resetsAt: new Date(now - 1).toISOString() },
+    { kind: 'weekly', usedPercent: 100, resetsAt: new Date(now + 10_000).toISOString() },
+  ];
+  assert.equal(app.museAutoRefreshDue(now), false);
+  assert.equal(app.museAutoRefreshDue(now + 10_001), true);
+  muse.windows[1].resetsAt = null;
+  assert.equal(app.museAutoRefreshDue(now + 10_001), false);
+});
+
+test('main: Muse prompts once after movement in the same poll and skips subsequent automatic queries', async () => {
+  const calls = [];
+  const now = Date.now();
+  const baseline = reading('codex', 10, now - 1000);
+  const app = harness({ poll: async (registry, deps) => {
+    calls.push({ ids: registry.map((p) => p.id), retries: deps.retries });
+    return Object.fromEntries(registry.map((p) => [p.id, p.id === 'codex'
+      ? { ...baseline, fetchedAt: now, windows: [{ ...baseline.windows[0], usedPercent: 11 }] }
+      : reading(p.id, 20, now)]));
+  } });
+  app.settings.patch({ providers: { ...app.settings.get().providers, muse: true } });
+  app.setMerged({ codex: baseline });
+  await app.pollProvidersOnce(new AbortController().signal);
+  assert.equal(calls.filter((c) => c.ids.includes('muse')).length, 1);
+  assert.equal(calls.find((c) => c.ids.includes('muse')).retries, 0);
+  await app.pollProvidersOnce(new AbortController().signal);
+  assert.equal(calls.filter((c) => c.ids.includes('muse')).length, 1);
+});
+
+test('main: enabling a disabled provider triggers an immediate refresh', async () => {
+  const app = harness();
+  app.registerIpc();
+  assert.equal(app.refreshCount(), 0);
+  await app.handles.get('settings:patch')({}, {
+    providers: { ...app.settings.get().providers, antigravity: true },
+  });
+  assert.equal(app.refreshCount(), 1);
+  // Disabling a provider does not need an extra poll.
+  await app.handles.get('settings:patch')({}, {
+    providers: { ...app.settings.get().providers, antigravity: false },
+  });
+  assert.equal(app.refreshCount(), 1);
+});
+
+test('main: tray gauge reflects Antigravity secondary groups and formats windowless providers cleanly', () => {
+  const app = harness();
+  const now = Date.now();
+  app.updateTrayFromSnapshot({
+    now,
+    providers: [
+      { id: 'grok', title: 'Grok', plan: 'xAI', ok: true, enabled: true, windows: { session: null, weekly: null }, extras: [] },
+      {
+        id: 'antigravity', title: 'Antigravity', plan: 'Gemini', ok: true, enabled: true,
+        windows: {
+          session: { usedPercent: 5, resetsAt: new Date(now + 60_000).toISOString() },
+          weekly: { usedPercent: 2, resetsAt: new Date(now + 3600_000).toISOString() },
+        },
+        extras: [
+          { id: 'antigravity:group:3p-5h', kind: 'other', usedPercent: 85, resetsAt: new Date(now + 60_000).toISOString() },
+        ],
+      },
+    ],
+  });
+  assert.equal(app.gauges.at(-1), 0.85);
+  assert.match(app.tips.at(-1), /Grok: xAI/);
+  assert.doesNotMatch(app.tips.at(-1), /Grok: unknown/);
+  assert.match(app.tips.at(-1), /Antigravity: 5% \/ 2%/);
+});
+
+test('main: deprecated gemini key cannot be stored or tested, only inspected/removed', async () => {
+  const app = harness({ confirmResponse: 0 });
+  app.registerIpc();
+  assert.equal((await app.handles.get('provider:saveKey')({}, 'gemini', 'synthetic-key-1234')).ok, false);
+  assert.equal((await app.handles.get('provider:testKey')({}, 'gemini')).ok, false);
+  const canceled = await app.handles.get('provider:removeKey')({}, 'gemini');
+  assert.equal(canceled.ok, false);
+  assert.equal(canceled.error, 'Cancelled');
+  assert.equal(app.dialogs.length, 1);
+  assert.match(app.dialogs[0].message, /Gemini \(deprecated\)/);
+});
+
+test('main: tray gauge and tooltip skip redundant redraws when values are unchanged', () => {
+  const app = harness();
+  const now = Date.now();
+  const snap = {
+    now,
+    providers: [{
+      id: 'codex', title: 'Codex', ok: true, enabled: true,
+      windows: {
+        session: { usedPercent: 42, resetsAt: new Date(now + 60_000).toISOString() },
+        weekly: { usedPercent: 10, resetsAt: new Date(now + 3600_000).toISOString() },
+      },
+      extras: [],
+    }],
+  };
+  app.updateTrayFromSnapshot(snap);
+  const drawsAfterFirst = app.gauges.length;
+  const tipsAfterFirst = app.tips.length;
+  app.updateTrayFromSnapshot(snap);
+  app.updateTrayFromSnapshot(snap);
+  assert.equal(app.gauges.length, drawsAfterFirst, 'identical fill does not re-encode PNG');
+  assert.equal(app.tips.length, tipsAfterFirst, 'identical tooltip does not call setToolTip');
+  snap.providers[0].windows.session.usedPercent = 55;
+  app.updateTrayFromSnapshot(snap);
+  assert.equal(app.gauges.length, drawsAfterFirst + 1);
+  assert.equal(app.tips.length, tipsAfterFirst + 1);
 });

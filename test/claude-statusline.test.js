@@ -6,7 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { captureUsage, usagePath, installCapture, restoreCapture } = require('../src/main/claudeStatusline');
+const { captureUsage, captureDir, usagePath, installCapture, restoreCapture } = require('../src/main/claudeStatusline');
 const { fetchClaudeQuotas } = require('../src/main/providers/claude');
 const { mergeWithCache } = require('../src/main/providers');
 
@@ -63,10 +63,39 @@ test('installed wrapper preserves prior stdout and stdin and reinstall does not 
     input: JSON.stringify({ model: { display_name: 'Opus' }, rate_limits: {
       five_hour: { used_percentage: 12, resets_at: (now + 3600_000) / 1000 },
     } }), encoding: 'utf8', timeout: 10000, windowsHide: true,
+    env: { ...process.env, CLAUDE_CONFIG_DIR: dir },
   });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, 'existing:Opus');
   assert.equal(JSON.parse(fs.readFileSync(usagePath(dir), 'utf8')).windows.five_hour.usedPercent, 12);
+});
+
+test('a collector run by another profile\'s session records under that session\'s profile', (t) => {
+  const installed = tempProfile(t);
+  const session = tempProfile(t);
+  installCapture(installed);
+  const now = Date.now();
+  const run = (env) => spawnSync(process.execPath, [path.join(installed, 'ai-usage-tracker', 'collector.cjs'), installed.replace(/\\/g, '/')], {
+    input: JSON.stringify({ rate_limits: { seven_day: { used_percentage: 84, resets_at: (now + 3600_000) / 1000 } } }),
+    encoding: 'utf8', timeout: 10000, windowsHide: true, env: { ...process.env, ...env },
+  });
+  assert.equal(run({ CLAUDE_CONFIG_DIR: session }).status, 0);
+  assert.equal(fs.existsSync(usagePath(installed)), false);
+  assert.equal(JSON.parse(fs.readFileSync(usagePath(session), 'utf8')).windows.seven_day.usedPercent, 84);
+  // A session folder that does not exist gets nothing, and neither does this profile.
+  assert.equal(run({ CLAUDE_CONFIG_DIR: path.join(session, 'missing') }).status, 0);
+  assert.equal(fs.existsSync(path.join(session, 'missing')), false);
+  assert.equal(fs.existsSync(usagePath(installed)), false);
+  // Same folder spelled differently (slashes, case on Windows) still matches.
+  const spelled = process.platform === 'win32' ? installed.replace(/\\/g, '/').toUpperCase() : `${installed}/`;
+  assert.equal(run({ CLAUDE_CONFIG_DIR: spelled }).status, 0);
+  assert.equal(JSON.parse(fs.readFileSync(usagePath(installed), 'utf8')).windows.seven_day.usedPercent, 84);
+});
+
+test('captureDir: unset CLAUDE_CONFIG_DIR means the default ~/.claude profile', () => {
+  const home = path.join(os.homedir(), '.claude');
+  assert.equal(captureDir(home, {}), home);
+  assert.equal(captureDir(home, { CLAUDE_CONFIG_DIR: '  ' }), home);
 });
 
 test('undo restores only the status line, keeps later settings and cached data, and is idempotent', (t) => {

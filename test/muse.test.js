@@ -7,7 +7,7 @@ const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 
-const { normalizeMuseUsage, fetchMuseQuotas, resolveMuseTarget, parseMuseBinName } = require('../src/main/providers/muse');
+const { normalizeMuseUsage, applyQuotaExhausted, fetchMuseQuotas, resolveMuseTarget, parseMuseBinName } = require('../src/main/providers/muse');
 const { findWindow } = require('../src/main/providers/model');
 
 const FIX = (name) => JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', name), 'utf8'));
@@ -71,7 +71,7 @@ test('muse: a non-5h-class window is not relabelled as the session window', () =
 /** Minimal fake `muse serve` child: answers initialize, then usage/read.
  * Records every method received in `seen` (when given). Answers
  * session/start + turn/start too, emitting turn/completed. */
-function fakeMuseServe(result, seen) {
+function fakeMuseServe(result, seen, completedParams = {}) {
   return () => {
     const child = new EventEmitter();
     child.stdout = new PassThrough();
@@ -96,7 +96,7 @@ function fakeMuseServe(result, seen) {
         } else if (msg.method === 'turn/start') {
           if (seen) seen.push(`turn:${msg.params.input[0].text}:${msg.params.reasoningEffort}`);
           child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
-          setImmediate(() => child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: {} })}\n`));
+          setImmediate(() => child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: completedParams })}\n`));
         } else if (msg.method === 'usage/read') {
           child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result })}\n`);
         }
@@ -183,4 +183,28 @@ test('muse: resolveMuseTarget prefers a direct exe and wraps .cmd shims', () => 
   assert.equal(wrapped.exe, 'cmd.exe');
   assert.deepEqual(wrapped.args, ['/d', '/s', '/c', '"C:\\x\\muse.cmd" serve --no-session-log']);
   assert.equal(resolveMuseTarget({}, { command: null, installDir: null }), null);
+});
+
+test('muse: out-of-usage tiny prompt reports the matching window full', async () => {
+  const resetsAtMs = Date.now() + 2 * 3600_000;
+  const fixture = FIX('muse-usage.json');
+  fixture.usage.window.resetsAtMs = resetsAtMs;
+  const snap = await fetchMuseQuotas({
+    spawnImpl: fakeMuseServe(fixture, null, { terminal: 'failed',
+      error: { kind: 'modelError', message: 'out of usage', retryable: false,
+        quota: { limitKind: 'tierLimit', resetsAtMs } } }),
+    target: { exe: 'muse-fake', args: [] },
+    force: true,
+  });
+  assert.equal(snap.ok, true);
+  assert.equal(findWindow(snap, 'session').usedPercent, 100);
+  assert.equal(findWindow(snap, 'session').resetsAt, new Date(resetsAtMs).toISOString());
+  assert.ok(findWindow(snap, 'weekly').usedPercent < 100);
+});
+
+test('muse: out-of-usage with no prior reading still yields a full window', () => {
+  const now = Date.now();
+  const snap = applyQuotaExhausted(normalizeMuseUsage({}), { limitKind: 'tierLimit', resetsAtMs: now + 3 * 24 * 3600_000 }, now);
+  assert.equal(snap.ok, true);
+  assert.equal(findWindow(snap, 'weekly').usedPercent, 100);
 });

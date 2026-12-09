@@ -24,7 +24,7 @@ function snapshot(extra = {}) {
 
 test('reading cache: roundtrip every provider and profile, always loaded as stale', (t) => {
   const filePath = cacheFile(t);
-  const ids = ['codex', 'claude', 'zai', 'grok', 'gemini', 'openrouter',
+  const ids = ['codex', 'claude', 'zai', 'grok', 'openrouter', 'antigravity',
     'codex-profile-work', 'claude-profile-work'];
   const readings = Object.fromEntries(ids.map((id) => [id, snapshot({ providerId: id })]));
   readings.claude.notes = ['From Claude Code status line'];
@@ -140,4 +140,25 @@ test('reading cache: Claude model-specific windows round-trip with their observa
   saveReadings(filePath, { claude: reading }, ['claude']);
   const [, model] = loadReadings(filePath, ['claude']).claude.windows;
   assert.deepEqual(model, reading.windows[1]);
+});
+
+test('reading cache: Antigravity readings preserve CLI source and secondary group windows', (t) => {
+  const filePath = cacheFile(t);
+  const reading = snapshot({
+    providerId: 'antigravity',
+    plan: 'Gemini',
+    source: 'agy-cli',
+    notes: ['From Antigravity CLI (agy)'],
+    windows: [
+      { id: 'antigravity:gemini-5h', kind: 'session', label: '5 hr', usedPercent: 3, resetsAt: '2026-10-02T10:00:00.000Z', periodSeconds: 18000 },
+      { id: 'antigravity:group:3p-5h', kind: 'other', label: 'Claude/GPT 5 hr', usedPercent: 12, resetsAt: null, periodSeconds: 18000 },
+    ],
+  });
+  saveReadings(filePath, { antigravity: reading }, ['antigravity']);
+  const loaded = loadReadings(filePath, ['antigravity']).antigravity;
+  assert.equal(loaded.source, 'agy-cli');
+  assert.deepEqual(loaded.notes, ['From Antigravity CLI (agy)']);
+  assert.equal(loaded.windows.length, 2);
+  assert.equal(loaded.windows[1].id, 'antigravity:group:3p-5h');
+  assert.equal(loaded.windows[1].usedPercent, 12);
 });

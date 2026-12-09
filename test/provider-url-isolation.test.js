@@ -4,17 +4,15 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createRegistry, pollAll } = require('../src/main/providers');
 
-const networkProviders = ['zai', 'grok', 'gemini', 'openrouter'];
+const networkProviders = ['zai', 'grok', 'openrouter'];
 const paths = {
   zai: '/api/monitor/usage/quota/limit',
   grok: '/v1/api-key',
-  gemini: '/v1beta/models?pageSize=1',
   openrouter: '/api/v1/key',
 };
 const defaultBases = {
   zai: 'https://api.z.ai',
   grok: 'https://api.x.ai',
-  gemini: 'https://generativelanguage.googleapis.com',
   openrouter: 'https://openrouter.ai',
 };
 
@@ -42,13 +40,8 @@ function assertRequests(requests, bases) {
   for (const id of networkProviders) {
     const request = requests.find((entry) => entry.url === `${bases[id]}${paths[id]}`);
     assert.ok(request, `${id} uses its own endpoint`);
-    if (id === 'gemini') {
-      assert.equal(request.headers['x-goog-api-key'], 'fake-gemini-key');
-      assert.equal(request.headers.Authorization, undefined);
-    } else {
-      assert.equal(request.headers.Authorization, `Bearer fake-${id}-key`);
-      assert.equal(request.headers['x-goog-api-key'], undefined);
-    }
+    assert.equal(request.headers.Authorization, `Bearer fake-${id}-key`);
+    assert.equal(request.headers['x-goog-api-key'], undefined);
   }
 }
 

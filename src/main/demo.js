@@ -14,6 +14,7 @@ function loadDemoSnapshots(fixturePath, now = Date.now()) {
     codex: { session: 2 * 60 * min, weekly: 4 * 24 * 60 * min },
     claude: { session: 38 * min, weekly: 2 * 24 * 60 * min },
     zai: { session: 3 * 60 * min, weekly: 5 * 24 * 60 * min },
+    antigravity: { session: 4 * 60 * min, weekly: 6 * 24 * 60 * min },
   };
   const out = {};
   for (const [id, snap] of Object.entries(raw)) {

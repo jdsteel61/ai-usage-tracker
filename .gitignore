@@ -4,3 +4,5 @@ dist/
 .upstream/
 .env
 dist-ui/
+/old versions/
+ANNOUNCE-DRAFT.md

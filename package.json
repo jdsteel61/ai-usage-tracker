@@ -1,10 +1,32 @@
 {
   "name": "ai-usage-tracker",
-  "version": "1.6.1",
-  "description": "Quiet Windows tray monitor for Codex, Claude Code, and Z.ai included quota usage",
+  "version": "1.7.0",
+  "description": "Quiet Windows tray monitor for Codex, Claude Code, Antigravity, Muse, Z.ai, Grok, and OpenRouter quota usage",
   "main": "src/main/main.js",
   "private": true,
   "license": "MIT",
+  "author": "Jeremy Steel (https://github.com/jdsteel61)",
+  "homepage": "https://github.com/jdsteel61/ai-usage-tracker#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jdsteel61/ai-usage-tracker.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jdsteel61/ai-usage-tracker/issues"
+  },
+  "keywords": [
+    "electron",
+    "windows",
+    "tray",
+    "ai",
+    "quota",
+    "codex",
+    "claude-code",
+    "antigravity",
+    "muse",
+    "openrouter",
+    "zai"
+  ],
   "engines": {
     "node": ">=20.0.0"
   },

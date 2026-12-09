@@ -1,5 +1,11 @@
-# Normalize text files to LF in the repo; checkouts follow platform config.
-* text=auto
+# Normalize text files to LF in the repo for clean cross-platform diffs.
+* text=auto eol=lf
+
+# Windows batch and PowerShell scripts need CRLF.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
 
 # Binaries
 *.png binary
+*.ico binary

@@ -15,9 +15,9 @@ const { fetchCodexQuotas } = require('./codex');
 const { fetchClaudeQuotas } = require('./claude');
 const { fetchZaiQuotas } = require('./zai');
 const { fetchGrokQuotas } = require('./grok');
-const { fetchGeminiQuotas } = require('./gemini');
 const { fetchOpenRouterQuotas } = require('./openrouter');
 const { fetchMuseQuotas } = require('./muse');
+const { fetchAntigravityQuotas } = require('./antigravity');
 
 const DEFAULT_TIMEOUT_MS = 20_000;
 const RETRYABLE = new Set(['TIMEOUT', 'NETWORK', 'EXIT', 'RPC', 'HTTP_5xx']);
@@ -158,7 +158,11 @@ async function pollProvider(provider, deps = {}) {
  */
 async function pollAll(providers, deps = {}) {
   const entries = await Promise.allSettled(
-    providers.map(async (p) => [p.id, await pollProvider(p, { ...deps, fetchQuotas: p.fetchQuotas })]),
+    providers.map(async (p) => {
+      const snap = await pollProvider(p, { ...deps, timeoutMs: p.timeoutMs || deps.timeoutMs, fetchQuotas: p.fetchQuotas });
+      if (deps.onResult) deps.onResult(p.id, snap);
+      return [p.id, snap];
+    }),
   );
   const out = {};
   for (const entry of entries) {
@@ -201,7 +205,7 @@ function mergeWithCache(fresh, cache = {}) {
 }
 
 /** Production registry. Per-provider `getKey` deps are wired to Credential Manager. */
-function createRegistry({ zaiDeps = {}, grokDeps = {}, geminiDeps = {}, openrouterDeps = {}, claudeProfiles = [], codexProfiles = [] } = {}) {
+function createRegistry({ zaiDeps = {}, grokDeps = {}, openrouterDeps = {}, claudeProfiles = [], codexProfiles = [] } = {}) {
   const adapterDeps = (shared = {}, own = {}) => {
     // Endpoint overrides belong to one provider; a shared URL must never
     // redirect another provider's authentication header to that host.
@@ -230,9 +234,9 @@ function createRegistry({ zaiDeps = {}, grokDeps = {}, geminiDeps = {}, openrout
     })),
     { id: 'zai', title: 'Z.ai', fetchQuotas: (deps) => fetchZaiQuotas(adapterDeps(deps, zaiDeps)) },
     { id: 'grok', title: 'Grok', fetchQuotas: (deps) => fetchGrokQuotas(adapterDeps(deps, grokDeps)) },
-    { id: 'gemini', title: 'Gemini', fetchQuotas: (deps) => fetchGeminiQuotas(adapterDeps(deps, geminiDeps)) },
     { id: 'openrouter', title: 'OpenRouter', fetchQuotas: (deps) => fetchOpenRouterQuotas(adapterDeps(deps, openrouterDeps)) },
     { id: 'muse', title: 'Muse', fetchQuotas: (deps) => fetchMuseQuotas(deps) },
+    { id: 'antigravity', title: 'Antigravity', fetchQuotas: (deps) => fetchAntigravityQuotas(deps) },
   ];
 }
 

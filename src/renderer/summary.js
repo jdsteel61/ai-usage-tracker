@@ -14,11 +14,16 @@
  *   Grok: unavailable (NO_KEY)
  */
 (function (global) {
+  const TIME_FMT_24 = new Intl.DateTimeFormat('en-US', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const TIME_FMT_12 = new Intl.DateTimeFormat('en-US', { hour: '2-digit', minute: '2-digit', hour12: true });
+  const WEEKDAY_FMT = new Intl.DateTimeFormat('en-US', { weekday: 'short' });
+  const STAMP_FMT_24 = new Intl.DateTimeFormat('en-US', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const STAMP_FMT_12 = new Intl.DateTimeFormat('en-US', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: true });
+  const OBS_FMT_24 = new Intl.DateTimeFormat('en-US', { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+  const OBS_FMT_12 = new Intl.DateTimeFormat('en-US', { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true });
+
   function timeLabel(date, hour24) {
-    const fmt = new Intl.DateTimeFormat('en-US', hour24
-      ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }
-      : { hour: '2-digit', minute: '2-digit', hour12: true });
-    return fmt.format(date);
+    return (hour24 ? TIME_FMT_24 : TIME_FMT_12).format(date);
   }
 
   /** "12:40" when <24h away in either direction, "Thu 15:00" when further. */
@@ -27,8 +32,7 @@
     if (!Number.isFinite(t)) return null;
     const d = new Date(t);
     if (Math.abs(t - now) < 24 * 3600 * 1000) return timeLabel(d, hour24);
-    const day = new Intl.DateTimeFormat('en-US', { weekday: 'short' }).format(d);
-    return `${day} ${timeLabel(d, hour24)}`;
+    return `${WEEKDAY_FMT.format(d)} ${timeLabel(d, hour24)}`;
   }
 
   function windowLine(w, now, hour24) {
@@ -37,20 +41,32 @@
       return `${w.label || '?'} current usage unknown (last window ${Math.round(w.usedPercent)}%; reset passed ${resetLabel(w.resetsAt, now, hour24)})`;
     }
     let s = `${w.label || '?'} ${Math.round(w.usedPercent)}%`;
-    if (w.resetsAt === null || w.resetsAt === undefined) s += ' (does not reset)';
-    else {
+    if (w.resetsAt === null || w.resetsAt === undefined) {
+      if (!(Number.isFinite(w.periodSeconds) && w.periodSeconds > 0)) s += ' (does not reset)';
+    } else {
       const r = resetLabel(w.resetsAt, now, hour24);
       if (r) s += Date.parse(w.resetsAt) <= now ? ` (reset passed ${r})` : ` (resets ${r})`;
     }
     return s;
   }
 
+  function cleanLabel(label) {
+    return String(label || '').replace(/[^\p{L}\p{N} .\-_+/()]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
+  }
+
   /** Claude model-specific weekly limits (API top-up only), plain text, live ones only. */
   function modelLimits(p, now) {
     return (Array.isArray(p.extras) ? p.extras : []).filter((w) => w && typeof w.id === 'string'
       && w.id.startsWith('claude:model:') && Number.isFinite(w.usedPercent) && !(Date.parse(w.resetsAt) <= now))
-      .map((w) => ({ name: String(w.label || '').replace(/[^\p{L}\p{N} .\-_+()]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 40),
+      .map((w) => ({ name: cleanLabel(w.label).replace(/\//g, ' ').replace(/\s+/g, ' ').trim(),
         w })).filter((m) => m.name);
+  }
+
+  /** Secondary model-group quota buckets (e.g. Antigravity Claude/GPT pool), live ones only. */
+  function groupLimits(p, now) {
+    return (Array.isArray(p.extras) ? p.extras : []).filter((w) => w && typeof w.id === 'string'
+      && w.id.startsWith('antigravity:group:') && Number.isFinite(w.usedPercent) && !(Date.parse(w.resetsAt) <= now))
+      .map((w) => ({ name: cleanLabel(w.label), w })).filter((m) => m.name);
   }
 
   function readingAge(fetchedAt, now) {
@@ -109,9 +125,12 @@
   }
 
   function readingStatus(p, { now = Date.now(), intervalMinutes = 5, hour24 = true } = {}) {
+    if (p.loading) return { state: 'loading', label: 'loading', detail: 'Refreshing this subscription; showing the previous reading until the check finishes.' };
     const api = isClaudeApi(p) || (!p.ok && !!p.account?.apiEnabled);
     const local = !api && (p.source === 'claude-statusline' || (p.notes || []).includes('From Claude Code status line')
       || p.id === 'claude' || (p.id || '').startsWith('claude-profile-'));
+    const agy = !api && !local && (p.source === 'agy-cli' || p.id === 'antigravity'
+      || (p.notes || []).includes('From Antigravity CLI (agy)'));
     const age = p.ok ? readingAge(p.fetchedAt, now) : null;
     const limit = (api ? 35 : local ? 15 : 2 * intervalMinutes) * 60_000;
     const expired = Object.values(p.windows || {}).some((w) => w && Date.parse(w.resetsAt) <= now);
@@ -123,14 +142,19 @@
         : state === 'waiting' ? 'Waiting: no successful reading yet'
           : api ? 'Current: recent usage from the Claude usage API'
             : local ? 'Current: recent usage captured from Claude Code' : 'Current: last provider check succeeded',
-      api ? 'Source: Claude usage API (opt-in top-up; used when local capture is over 25 minutes old)'
-        : local ? 'Source: local Claude Code status line; use Claude Code to update' : 'Source: provider metadata check',
+      api ? 'Source: Claude usage API (opt-in top-up; used when local capture is over 10 minutes old)'
+        : local ? 'Source: local Claude Code status line; use Claude Code to update'
+          : agy ? 'Source: Antigravity CLI (agy usage)' : 'Source: provider metadata check',
       age ? `Reading age: ${age}` : '',
-      p.ok && Number.isFinite(p.fetchedAt) ? `Observed: ${new Date(p.fetchedAt).toLocaleString('en-US', { hour12: !hour24 })}` : '',
+      p.ok && Number.isFinite(p.fetchedAt) ? `Observed: ${(hour24 ? OBS_FMT_24 : OBS_FMT_12).format(p.fetchedAt)}` : '',
       expired ? 'Reset passed: the displayed percentage belongs to the previous window' : '',
       expired ? 'Current usage is unknown until a new reading arrives; the old percentage is historical only' : '',
       accountDetail(p),
       ...(modelLimits(p, now).length ? ['Model weekly limits:', ...modelLimits(p, now).map(({ name, w }) => {
+        const r = resetLabel(w.resetsAt, now, hour24);
+        return `  ${name} ${Math.round(w.usedPercent)}% used${r ? ` (resets ${r})` : ''}`;
+      })] : []),
+      ...(groupLimits(p, now).length ? ['Other model groups:', ...groupLimits(p, now).map(({ name, w }) => {
         const r = resetLabel(w.resetsAt, now, hour24);
         return `  ${name} ${Math.round(w.usedPercent)}% used${r ? ` (resets ${r})` : ''}`;
       })] : []),
@@ -139,6 +163,7 @@
         ? `Rate limited; next retry ${resetLabel(new Date(p.error.retryAt).toISOString(), now, hour24)}. Refresh respects this pause.` : '',
     ].filter(Boolean);
     return { state, label: failure === 'API login rejected' ? 'login rejected' : failure === 'API rate limited' ? 'rate limited'
+      : p.error && !['WAITING', 'NO_DATA', 'QUEUED'].includes(p.error.code) ? 'update failed'
       : p.accountWarning ? 'account warning' : state, detail: lines.join('\n') };
   }
 
@@ -173,6 +198,10 @@
       if (line) parts.push(line);
     }
     for (const { name, w } of modelLimits(p, now)) parts.push(`${name} week ${Math.round(w.usedPercent)}%`);
+    for (const { name, w } of groupLimits(p, now)) {
+      const r = resetLabel(w.resetsAt, now, hour24);
+      parts.push(`${name} ${Math.round(w.usedPercent)}%${r ? ` (resets ${r})` : ''}`);
+    }
     if (!parts.length) {
       for (const note of p.notes || []) parts.push(note);
       if (!parts.length) parts.push('no quota windows reported');
@@ -187,10 +216,7 @@
     if (!snap || !Array.isArray(snap.providers)) return '';
     const hour24 = !opts || opts.hour24 !== false;
     const now = (opts && Number.isFinite(opts.now)) ? opts.now : snap.now || Date.now();
-    const stamp = new Intl.DateTimeFormat('en-US', {
-      year: 'numeric', month: '2-digit', day: '2-digit', ...{},
-      ...(hour24 ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' } : { hour: '2-digit', minute: '2-digit', hour12: true }),
-    }).format(new Date(now));
+    const stamp = (hour24 ? STAMP_FMT_24 : STAMP_FMT_12).format(now);
     const lines = [`AI usage - ${stamp}`];
     for (const p of snap.providers) {
       if (!p || p.enabled === false) continue;

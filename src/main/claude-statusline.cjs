@@ -3,14 +3,16 @@
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { captureUsage } = require('./claudeStatusline');
+const { captureUsage, captureDir } = require('./claudeStatusline');
 
 const configDir = process.argv[2];
 const input = fs.readFileSync(0, 'utf8');
 let data = null;
 try {
   data = JSON.parse(input);
-  captureUsage(data, configDir);
+  // Record under the session's own profile, which may not be this collector's.
+  const target = captureDir(configDir);
+  if (target) captureUsage(data, target);
 } catch { /* capture must not disrupt the existing status line */ }
 
 let forward = {};

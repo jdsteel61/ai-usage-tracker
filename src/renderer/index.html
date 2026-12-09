@@ -51,6 +51,8 @@
       <div class="pane" role="tabpanel" id="pane-general" aria-labelledby="tab-general">
         <label class="row">Refresh (min)
           <input type="number" id="set-interval" min="1" max="1440" step="1" /></label>
+        <label class="row"><input type="checkbox" id="set-muse-auto" /> Auto-refresh Muse usage</label>
+        <p class="info-text">Runs a tiny Muse prompt at most once every 60 minutes, only after another model's quota usage increases within the past hour. Pauses at 100% until all exhausted quotas reset. Uses a small amount of subscription quota.</p>
         <label class="row">Percent
           <select id="set-percentmode">
             <option value="used">Used</option>
@@ -82,9 +84,9 @@
           <label class="row"><input type="checkbox" id="set-prov-claude" /> Claude</label>
           <label class="row"><input type="checkbox" id="set-prov-zai" /> Z.ai</label>
           <label class="row"><input type="checkbox" id="set-prov-grok" /> Grok</label>
-          <label class="row"><input type="checkbox" id="set-prov-gemini" /> Gemini</label>
           <label class="row"><input type="checkbox" id="set-prov-openrouter" /> OpenRouter</label>
           <label class="row"><input type="checkbox" id="set-prov-muse" /> Muse</label>
+          <label class="row"><input type="checkbox" id="set-prov-antigravity" /> Antigravity</label>
         </div>
         <div class="sec-head"><h3>Codex profiles</h3><button class="info" aria-controls="info-codex" aria-expanded="false" aria-label="About Codex profiles" title="Details">i</button><button id="btn-codex-profile-add" class="small-btn">Add profile…</button></div>
         <p class="info-text" id="info-codex" hidden>Add another signed-in Codex home folder. Each profile gets its own card and history.</p>
@@ -96,7 +98,7 @@
         <div class="info-text" id="info-claude" hidden>
           <p><strong>Capture</strong> (optional) wraps Claude Code's status-line command and saves only usage percentages and reset times locally. Needs Node.js on PATH.</p>
           <p><strong>Undo</strong> restores the previous status line if unchanged. Removing a profile or quitting does not undo capture, so undo first.</p>
-          <p><strong>API top-up</strong> is off by default. It fills in readings over 25 minutes old by reading the saved login (read-only) and asking Claude's usage API, so it also sees usage from other machines (e.g. Claude Code over SSH); keep this PC's profile signed in. Rate-limited and backed off after HTTP 429; tokens are never refreshed.</p>
+          <p><strong>API top-up</strong> is off by default. It fills in readings over 10 minutes old by reading the saved login (read-only) and asking Claude's usage API, so it also sees usage from other machines (e.g. Claude Code over SSH); keep this PC's profile signed in. Rate-limited and backed off after HTTP 429; tokens are never refreshed.</p>
           <p><strong>Verify</strong> checks the saved login against Claude's account API (same rate budget); it lasts for this session.</p>
         </div>
         <div class="account">

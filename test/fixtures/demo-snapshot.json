@@ -45,5 +45,19 @@
     "notes": ["From Muse local host"],
     "fetchedAt": 0,
     "source": "muse-serve"
+  },
+  "antigravity": {
+    "providerId": "antigravity",
+    "ok": true,
+    "plan": "Gemini",
+    "windows": [
+      { "id": "antigravity:gemini-5h", "kind": "session", "label": "5 hr", "usedPercent": 14, "resetsAt": null, "periodSeconds": 18000 },
+      { "id": "antigravity:gemini-weekly", "kind": "weekly", "label": "Week", "usedPercent": 6, "resetsAt": null, "periodSeconds": 604800 },
+      { "id": "antigravity:group:3p-5h", "kind": "other", "label": "Claude/GPT 5 hr", "usedPercent": 0, "resetsAt": null, "periodSeconds": 18000 },
+      { "id": "antigravity:group:3p-weekly", "kind": "other", "label": "Claude/GPT Week", "usedPercent": 8, "resetsAt": null, "periodSeconds": 604800 }
+    ],
+    "notes": ["From Antigravity CLI (agy)"],
+    "fetchedAt": 0,
+    "source": "agy-cli"
   }
 }

@@ -62,6 +62,12 @@ async function main() {
       await fs.writeFile(`${archive}.sha256`, `${hash.digest('hex')}  ${path.basename(archive)}\n`);
       console.log(`Download assets: ${archive}\n                 ${archive}.sha256`);
     }
+    // Publish the launcher target only after the complete build succeeds.
+    await fs.writeFile(path.join(root, 'dist', 'latest.json'), `${JSON.stringify({
+      version: pkg.version,
+      executable: path.relative(root, path.join(appDirectory, `${pkg.name}.exe`)),
+    }, null, 2)}\n`);
+    console.log('Open the latest build: double-click "Launch AI Usage Tracker.cmd" in the repository folder.');
   } finally {
     // Only remove the staging directory created by this invocation.
     await fs.rm(staging, { recursive: true, force: true });

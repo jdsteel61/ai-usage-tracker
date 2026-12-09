@@ -32,16 +32,20 @@
     return h % 24 ? `${d}d ${h % 24}h` : `${d}d`;
   }
 
+  // Cached Intl formatters (re-instantiating per tick/row burns ICU CPU).
+  const TIME_FMT_24 = new Intl.DateTimeFormat('en-US', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const TIME_FMT_12 = new Intl.DateTimeFormat('en-US', { hour: '2-digit', minute: '2-digit', hour12: true });
+  const FULL_FMT_24 = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const FULL_FMT_12 = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true });
+  const DAY_TIME_FMT_24 = new Intl.DateTimeFormat('en-US', { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const DAY_TIME_FMT_12 = new Intl.DateTimeFormat('en-US', { weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: true });
+  const LOCAL_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || 'local time';
+
   function resetClock(resetsAt, hour24) {
     const t = Date.parse(resetsAt);
     if (!Number.isFinite(t)) return null;
-    const fmt = new Intl.DateTimeFormat('en-US', hour24
-      ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }
-      : { hour: '2-digit', minute: '2-digit', hour12: true });
-    const full = new Intl.DateTimeFormat('en-US', {
-      month: 'short', day: 'numeric',
-      ...(hour24 ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' } : { hour: '2-digit', minute: '2-digit', hour12: true }),
-    });
+    const fmt = hour24 ? TIME_FMT_24 : TIME_FMT_12;
+    const full = hour24 ? FULL_FMT_24 : FULL_FMT_12;
     return `${fmt.format(t)} (${full.format(t)})`;
   }
 
@@ -129,31 +133,31 @@
     if (e.target.closest && e.target.closest('[data-tip]')) hideTip();
   });
 
+  let lastClockRenderKey = '';
+
   function renderClock() {
     const hour24 = !settings || settings.clock24 !== false;
-    const fmt = new Intl.DateTimeFormat('en-US', hour24
-      ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }
-      : { hour: '2-digit', minute: '2-digit', hour12: true });
-    const clock = fmt.format(new Date());
-    const age = lastUpdated === null ? '--' : ageLabel(Date.now() - lastUpdated);
+    const fmt = hour24 ? TIME_FMT_24 : TIME_FMT_12;
+    const now = Date.now();
+    const clock = fmt.format(now);
+    const age = lastUpdated === null ? '--' : ageLabel(now - lastUpdated);
+    const intervalMs = (settings && Number.isFinite(settings.intervalMinutes)
+      ? settings.intervalMinutes : 5) * 60_000;
+    const staleAge = lastUpdated !== null && now - lastUpdated > 2 * intervalMs;
+    const renderKey = `${clock}|${age}|${staleAge}|${lastUpdated}|${hour24}`;
+    if (renderKey === lastClockRenderKey) return;
+    lastClockRenderKey = renderKey;
     clockEl.innerHTML = '';
     clockEl.append(document.createTextNode(`${clock} `));
     if (age !== null) {
       const span = document.createElement('span');
-      span.className = 'age';
-      // Amber when the data is older than twice the poll interval: something
-      // is wrong upstream (provider failing) or the machine just woke up.
-      const intervalMs = (settings && Number.isFinite(settings.intervalMinutes)
-        ? settings.intervalMinutes : 5) * 60_000;
-      if (lastUpdated !== null && Date.now() - lastUpdated > 2 * intervalMs) {
-        span.classList.add('staleAge');
-      }
+      span.className = staleAge ? 'age staleAge' : 'age';
       span.textContent = `\u00b7 ${age}`;
       clockEl.appendChild(span);
     }
     clockEl.title = lastUpdated === null
       ? 'Waiting for first update'
-      : `Last panel update ${fmt.format(new Date(lastUpdated))}; each card shows its own reading freshness`;
+      : `Last panel update ${fmt.format(lastUpdated)}; each card shows its own reading freshness`;
   }
 
   // ---- rendering ----
@@ -178,17 +182,14 @@
     }
     if (p.peak) {
       const hour24 = !settings || settings.clock24 !== false;
-      const timeOpt = hour24
-        ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }
-        : { hour: '2-digit', minute: '2-digit', hour12: true };
-      const fmtDayTime = (ms) => new Intl.DateTimeFormat('en-US', { weekday: 'short', ...timeOpt }).format(new Date(ms));
+      const fmtDayTime = (ms) => (hour24 ? DAY_TIME_FMT_24 : DAY_TIME_FMT_12).format(ms);
       const badge = document.createElement('span');
       const on = p.peak.mode === 'peak';
       badge.className = `peak-badge ${on ? 'on' : 'off'}`;
       badge.textContent = on ? 'PEAK' : 'OFF-PEAK';
       // Rich tooltip: meaning + Beijing rule + the same window in the user's
       // own timezone (representative current/next window, DST-aware via Intl).
-      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'local time';
+      const tz = LOCAL_TZ;
       const lines = [
         on ? 'PEAK: full credit cost per call' : 'OFF-PEAK: calls cost 50% of the base credit',
         'Z.ai peak window: Mon-Fri 14:00-18:00 Beijing (UTC+8)',
@@ -248,7 +249,11 @@
       err.textContent = isClaude
         ? p.error?.code === 'NO_AUTH' ? 'API login rejected — sign in locally' : p.error?.code === 'HTTP_429' ? 'API rate limited' : 'Waiting for usage'
         : p.error && p.error.message ? p.error.message : 'Unavailable';
-      if (isClaude) err.setAttribute('data-tip', p.error?.message || 'Use Claude Code to capture usage');
+      const errTip = [
+        p.error?.code ? `Status: ${p.error.code}` : '',
+        p.error?.message || (isClaude ? 'Use Claude Code to capture usage' : 'Unavailable'),
+      ].filter(Boolean).join('\n');
+      err.setAttribute('data-tip', errTip);
       err.title = p.error && p.error.code ? `code: ${p.error.code}` : '';
       card.appendChild(err);
     } else {
@@ -264,9 +269,41 @@
         // the two-row rhythm (e.g. plan variants with no weekly quota).
         card.appendChild(renderRow(p, 'weekly'));
       }
+      // Secondary model-group buckets (e.g. Antigravity Claude/GPT pool).
+      const groupExtras = (Array.isArray(p.extras) ? p.extras : [])
+        .filter((w) => w && typeof w.id === 'string' && w.id.startsWith('antigravity:group:') && Number.isFinite(w.usedPercent));
+      if (groupExtras.length) {
+        const extrasEl = document.createElement('div');
+        extrasEl.className = 'card-extras';
+        const now = Date.now();
+        const hour24 = !settings || settings.clock24 !== false;
+        const tipLines = [];
+        groupExtras.forEach((w, index) => {
+          if (index > 0) {
+            const sep = document.createElement('span');
+            sep.className = 'extra-sep';
+            sep.textContent = '\u00b7';
+            extrasEl.appendChild(sep);
+          }
+          const expired = Date.parse(w.resetsAt) <= now;
+          const item = document.createElement('span');
+          item.className = `extra-item ${expired ? 'expired' : pctClass(w.usedPercent)}`.trim();
+          const pctStr = expired ? '?' : displayPercent(w.usedPercent);
+          const cdStr = !expired && w.resetsAt ? countdown(w.resetsAt, now) : null;
+          item.textContent = `${w.label} ${pctStr}${cdStr ? ` (${cdStr})` : ''}`;
+          extrasEl.appendChild(item);
+          const used = Math.round(w.usedPercent);
+          const clock = w.resetsAt ? resetClock(w.resetsAt, hour24) : null;
+          const resetInfo = clock ? (expired ? `reset passed ${clock}` : `resets ${clock}`) : 'rolling window (starts on use)';
+          tipLines.push(`${w.label}: ${used}% used \u00b7 ${100 - used}% remaining (${resetInfo})`);
+        });
+        extrasEl.setAttribute('data-tip', tipLines.join('\n'));
+        card.appendChild(extrasEl);
+      }
       // Providers with no quota windows at all (e.g. Gemini) show notes only.
       for (const note of p.notes || []) {
         if (isClaude && (note === 'From Claude Code status line' || note === 'From Claude usage API')) continue;
+        if (p.id === 'antigravity' && note === 'From Antigravity CLI (agy)') continue;
         const n = document.createElement('div');
         n.className = 'card-note';
         n.textContent = note;
@@ -277,38 +314,81 @@
   }
 
   function updateReadingStatus(card, p) {
+    const now = Date.now();
     const status = window.AITRACKER_SUMMARY.readingStatus(p, {
-      now: Date.now(), intervalMinutes: settings?.intervalMinutes || 5,
+      now, intervalMinutes: settings?.intervalMinutes || 5,
       hour24: settings?.clock24 !== false,
     });
     const sourceEl = card.querySelector('.card-source');
-    if (sourceEl) sourceEl.textContent = p.ok ? window.AITRACKER_SUMMARY.sourceLabel(p, Date.now()) : '';
+    const sourceText = p.ok ? window.AITRACKER_SUMMARY.sourceLabel(p, now) : '';
+    if (sourceEl && sourceEl.textContent !== sourceText) sourceEl.textContent = sourceText;
     const indicator = card.querySelector('.reading-status');
-    indicator.className = `reading-status ${status.state}`;
-    indicator.textContent = status.label;
-    indicator.setAttribute('data-tip', status.detail);
-    indicator.setAttribute('aria-label', status.detail);
-    card.dataset.readingState = status.state;
+    const nextClass = `reading-status ${status.state}`;
+    if (indicator.className !== nextClass) indicator.className = nextClass;
+    if (indicator.textContent !== status.label) indicator.textContent = status.label;
+    if (indicator.getAttribute('data-tip') !== status.detail) {
+      indicator.setAttribute('data-tip', status.detail);
+      indicator.setAttribute('aria-label', status.detail);
+    }
+    if (card.dataset.readingState !== status.state) card.dataset.readingState = status.state;
   }
 
   function tickReadings() {
+    if (document.hidden) return;
     renderClock();
     if (!snapshot) return;
-    // Update in place so the compact controls and hovered cards stay stable.
+    const now = Date.now();
+    const hour24 = settings?.clock24 !== false;
+    // Update in place so the compact controls and hovered cards stay stable,
+    // skipping unchanged DOM writes to avoid unnecessary repaints.
     for (const card of cards.querySelectorAll('.card')) {
       const p = snapshot.providers.find((provider) => provider.id === card.dataset.providerId);
       if (p) updateReadingStatus(card, p);
       for (const cd of card.querySelectorAll('.wcountdown')) {
-        const expired = Date.parse(cd.dataset.resetsAt) <= Date.now();
-        cd.closest('.wrow').classList.toggle('expired', expired);
-        cd.textContent = expired ? 'ended' : countdown(cd.dataset.resetsAt, Date.now()) || '\u2014';
-        const clock = resetClock(cd.dataset.resetsAt, settings?.clock24 !== false);
-        cd.title = clock ? expired ? `Reset passed ${clock}; showing the previous window` : `Resets at ${clock}` : 'Reset time unknown';
+        const expired = Date.parse(cd.dataset.resetsAt) <= now;
         const row = cd.closest('.wrow');
-        row.querySelector('.wpct').textContent = expired ? '?' : row.dataset.percent;
-        row.title = `${expired ? row.dataset.historicalDetail : row.dataset.usageDetail} \u00b7 ${cd.dataset.resetsAt ? cd.title : 'does not reset'}`;
+        row.classList.toggle('expired', expired);
+        const nextCd = expired ? 'ended' : countdown(cd.dataset.resetsAt, now) || '\u2014';
+        if (cd.textContent !== nextCd) cd.textContent = nextCd;
+        const clock = resetClock(cd.dataset.resetsAt, hour24);
+        const nextCdTitle = clock ? expired ? `Reset passed ${clock}; showing the previous window` : `Resets at ${clock}` : 'Reset time unknown';
+        if (cd.title !== nextCdTitle) cd.title = nextCdTitle;
+        const pctEl = row.querySelector('.wpct');
+        const nextPct = expired ? '?' : row.dataset.percent;
+        if (pctEl.textContent !== nextPct) pctEl.textContent = nextPct;
+        const pace = paceInfo(Number(row.dataset.usedPercent), cd.dataset.resetsAt, Number(row.dataset.periodSeconds), now);
+        const paceEl = row.querySelector('.bar-pace');
+        if (paceEl) {
+          const hidePace = !pace || expired;
+          if (paceEl.hidden !== hidePace) paceEl.hidden = hidePace;
+          if (!hidePace) {
+            const left = `${(pace.elapsed * 100).toFixed(1)}%`;
+            if (paceEl.style.left !== left) paceEl.style.left = left;
+          }
+        }
+        const noReset = row.dataset.noResetLabel || 'does not reset';
+        const paceText = !expired && pace?.summary ? ` \u00b7 ${pace.summary}` : '';
+        const nextRowTitle = `${expired ? row.dataset.historicalDetail : row.dataset.usageDetail}${paceText} \u00b7 ${cd.dataset.resetsAt ? cd.title : noReset}`;
+        if (row.title !== nextRowTitle) row.title = nextRowTitle;
       }
     }
+  }
+
+  /** Elapsed fraction & burn-rate projection for a rolling window. */
+  function paceInfo(usedPercent, resetsAt, periodSeconds, now) {
+    if (!Number.isFinite(periodSeconds) || periodSeconds <= 0) return null;
+    const resetMs = Date.parse(resetsAt);
+    if (!Number.isFinite(resetMs) || resetMs <= now) return null;
+    const periodMs = periodSeconds * 1000;
+    const elapsed = (now - (resetMs - periodMs)) / periodMs;
+    if (!Number.isFinite(elapsed) || elapsed <= 0 || elapsed >= 1) return null;
+    const elapsedPct = Math.round(elapsed * 100);
+    let summary = `${elapsedPct}% of window elapsed`;
+    if (Number.isFinite(usedPercent) && usedPercent > 0 && elapsed >= 0.05) {
+      const projected = Math.round(usedPercent / elapsed);
+      summary += projected > 100 ? ` (pace ~${projected}%, ahead of pace)` : ` (pace ~${projected}%)`;
+    }
+    return { elapsed, summary };
   }
 
   function renderRow(p, kind) {
@@ -319,7 +399,8 @@
 
     const label = document.createElement('span');
     label.className = 'wlabel';
-    label.textContent = kind === 'session' ? (p.windows.session && p.windows.session.label) || '5 hr' : 'Week';
+    label.textContent = (p.windows && p.windows[kind] && p.windows[kind].label)
+      || (kind === 'session' ? '5 hr' : 'Week');
     row.appendChild(label);
 
     const w = p.windows ? p.windows[kind] : null;
@@ -335,41 +416,52 @@
       return row;
     }
 
+    const expired = Date.parse(w.resetsAt) <= now;
+    const pace = paceInfo(w.usedPercent, w.resetsAt, w.periodSeconds, now);
+
     const bar = document.createElement('div');
     bar.className = 'bar';
     const fill = document.createElement('div');
     fill.className = `bar-fill ${pctClass(w.usedPercent)}`;
     fill.style.width = `${Math.min(100, Math.max(0, w.usedPercent))}%`;
     bar.appendChild(fill);
+    const paceMark = document.createElement('div');
+    paceMark.className = 'bar-pace';
+    paceMark.hidden = !pace || expired;
+    if (pace && !expired) paceMark.style.left = `${(pace.elapsed * 100).toFixed(1)}%`;
+    bar.appendChild(paceMark);
     row.appendChild(bar);
 
     const pct = document.createElement('span');
     pct.className = 'wpct';
-    pct.textContent = displayPercent(w.usedPercent);
+    pct.textContent = expired ? '?' : displayPercent(w.usedPercent);
     row.appendChild(pct);
 
     const cd = document.createElement('span');
     cd.className = 'wcountdown';
     cd.dataset.resetsAt = w.resetsAt || '';
-    const expired = Date.parse(w.resetsAt) <= now;
-    pct.textContent = expired ? '?' : displayPercent(w.usedPercent);
     row.dataset.percent = displayPercent(w.usedPercent);
+    row.dataset.usedPercent = String(w.usedPercent);
+    row.dataset.periodSeconds = w.periodSeconds ? String(w.periodSeconds) : '';
+    const noResetLabel = w.periodSeconds ? 'rolling window (starts on use)' : 'does not reset';
+    row.dataset.noResetLabel = noResetLabel;
     row.classList.toggle('expired', expired);
     const cdText = expired ? 'ended' : countdown(w.resetsAt, now);
     if (cdText === null) {
       cd.textContent = '\u2014';
-      cd.title = 'Reset time unknown';
+      cd.title = w.periodSeconds ? 'Rolling window starts when used' : 'Does not reset';
     } else {
       cd.textContent = cdText;
       const clock = resetClock(w.resetsAt, hour24);
       if (clock) cd.title = expired ? `Reset passed ${clock}; showing the previous window` : `Resets at ${clock}`;
     }
     row.appendChild(cd);
-    // Hover detail for the whole row: used vs remaining + reset time.
+    // Hover detail for the whole row: used vs remaining + pace + reset time.
     const used = Math.round(w.usedPercent);
     row.dataset.usageDetail = `${w.label || kind}: ${used}% used \u00b7 ${100 - used}% remaining`;
     row.dataset.historicalDetail = `${w.label || kind}: current usage unknown; last window ${used}% used`;
-    row.title = `${expired ? row.dataset.historicalDetail : row.dataset.usageDetail} \u00b7 ${w.resetsAt ? cd.title : 'does not reset'}`;
+    const paceText = !expired && pace?.summary ? ` \u00b7 ${pace.summary}` : '';
+    row.title = `${expired ? row.dataset.historicalDetail : row.dataset.usageDetail}${paceText} \u00b7 ${w.resetsAt ? cd.title : noResetLabel}`;
     return row;
   }
 
@@ -404,6 +496,10 @@
 
   function render(snap) {
     snapshot = snap;
+    const refreshButton = document.getElementById('btn-refresh');
+    refreshButton.disabled = !!snap?.refreshing;
+    refreshButton.setAttribute('aria-busy', String(!!snap?.refreshing));
+    refreshButton.title = snap?.refreshing ? 'Refreshing subscriptions…' : 'Refresh now';
     lastUpdated = snap ? snap.lastUpdated : lastUpdated;
     hideTip(); // hovered elements are rebuilt below; avoid a stale tooltip
     cards.textContent = '';
@@ -495,7 +591,7 @@
   // ---- settings overlay ----
 
   const panel = document.getElementById('settings-panel');
-  const PROVIDER_IDS = ['codex', 'claude', 'zai', 'grok', 'gemini', 'openrouter', 'muse'];
+  const PROVIDER_IDS = ['codex', 'claude', 'zai', 'grok', 'openrouter', 'muse', 'antigravity'];
 
   // Tabs: one focused pane each. The choice lives in memory, so reopening
   // Settings returns to the last tab.
@@ -539,7 +635,8 @@
   const CLAUDE_TIPS = {
     capture: 'Enable capture: wraps Claude Code\'s status-line command and saves only usage percentages and reset times locally. Needs Node.js on PATH.',
     restore: 'Undo capture: restores the previous status line if unchanged. Removing a profile or quitting does not undo capture.',
-    topUp: 'Off by default. When local capture is over 25 minutes old, read this profile\'s saved login (read-only) and ask the Claude usage API. Rate-budgeted; never refreshes tokens.',
+    topUp: 'Off by default. When local capture is over 10 minutes old, read this profile\'s saved login (read-only) and ask the Claude usage API. Rate-budgeted; never refreshes tokens unless Renew login is also on.',
+    renew: 'Off by default. When this profile\'s saved login has expired, renew it with its refresh token and save the new tokens, so readings continue without opening Claude Code. Needs API top-up.',
     verify: 'Verify account: check the identity attached to this profile\'s saved login via the Claude API (same rate budget; lasts this session). Enable API top-up first.',
     remove: 'Stop tracking this profile. This does not undo capture, so undo first.',
   };
@@ -560,6 +657,7 @@
       document.getElementById(`set-prov-${id}`).checked = settings.providers[id] !== false;
     }
     document.getElementById('set-interval').value = settings.intervalMinutes;
+    document.getElementById('set-muse-auto').checked = !!settings.museAutoRefresh;
     document.getElementById('set-percentmode').value = settings.percentMode;
     document.getElementById('set-clock').value = settings.clock24 ? '24' : '12';
     document.getElementById('set-theme').value = settings.theme;
@@ -608,7 +706,7 @@
       restore.addEventListener('click', () => restoreCapture(profile.id, restore));
       const actions = document.createElement('div');
       actions.className = 'account-actions';
-      actions.append(capture, restore, apiTopUpLabel(profile.id), verifyAccountButton(profile.id));
+      actions.append(capture, restore, apiTopUpLabel(profile.id), tokenRefreshLabel(profile.id), verifyAccountButton(profile.id));
       const card = document.createElement('div');
       card.className = 'account';
       card.append(head, actions);
@@ -638,9 +736,30 @@
     return label;
   }
 
+  function tokenRefreshLabel(id) {
+    const label = document.createElement('label');
+    label.className = 'api-topup';
+    label.setAttribute('data-tip', CLAUDE_TIPS.renew);
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = !!(settings.claudeRenewLogin && settings.claudeRenewLogin[id]);
+    box.addEventListener('change', async () => {
+      box.disabled = true;
+      try {
+        const result = await window.tracker.setClaudeTokenRefresh(id, box.checked);
+        if (result.ok) settings = result.settings;
+        else if (!result.canceled) showToast(result.error || 'Could not change login renewal');
+        box.checked = !!(settings.claudeRenewLogin && settings.claudeRenewLogin[id]);
+      } catch { showToast('Could not change login renewal'); }
+      finally { box.disabled = false; }
+    });
+    label.append(box, ' Renew login');
+    return label;
+  }
+
   function renderDefaultApiTopUp() {
     const host = document.getElementById('claude-default-topup');
-    host.replaceChildren(apiTopUpLabel('claude'));
+    host.replaceChildren(apiTopUpLabel('claude'), tokenRefreshLabel('claude'));
     const row = document.getElementById('btn-claude-capture').parentElement;
     if (!document.getElementById('btn-claude-verify')) {
       const button = verifyAccountButton('claude');
@@ -739,6 +858,7 @@
     return window.tracker.saveSettings({
       providers,
       intervalMinutes: Number(document.getElementById('set-interval').value),
+      museAutoRefresh: document.getElementById('set-muse-auto').checked,
       percentMode: document.getElementById('set-percentmode').value,
       clock24: document.getElementById('set-clock').value === '24',
       theme: document.getElementById('set-theme').value,
@@ -775,9 +895,7 @@
     window.tracker.setLaunchAtLogin(e.target.checked);
   });
 
-  document.getElementById('btn-refresh').addEventListener('click', (e) => {
-    e.target.disabled = true;
-    setTimeout(() => { e.target.disabled = false; }, 2000); // debounced in main too
+  document.getElementById('btn-refresh').addEventListener('click', () => {
     window.tracker.refresh();
   });
 
@@ -788,7 +906,6 @@
   const KEY_PROVIDERS = [
     { id: 'zai', label: 'Z.ai', url: true },
     { id: 'grok', label: 'Grok (xAI)' },
-    { id: 'gemini', label: 'Gemini (AI Studio)' },
     { id: 'openrouter', label: 'OpenRouter' },
   ];
   const keyEls = {};
@@ -881,6 +998,41 @@
         setKeyStatus(el, 'Credential Manager unavailable', 'warn');
       }
     }
+    // Show a one-click cleanup block only if a legacy Gemini AI Studio key is still stored.
+    const host = document.getElementById('api-keys');
+    const existingLegacy = document.getElementById('legacy-gemini-key');
+    let hasLegacyGemini = false;
+    try { hasLegacyGemini = (await window.tracker.providerKeyExists('gemini')) === true; } catch { /* ignore */ }
+    if (hasLegacyGemini && !existingLegacy) {
+      const block = document.createElement('div');
+      block.className = 'key-block';
+      block.id = 'legacy-gemini-key';
+      const head = document.createElement('div');
+      head.className = 'key-head';
+      const name = document.createElement('span');
+      name.className = 'key-name';
+      name.textContent = 'Gemini (deprecated)';
+      const status = document.createElement('span');
+      status.className = 'key-status warn';
+      status.textContent = 'Replaced by Antigravity';
+      head.append(name, status);
+      const row = document.createElement('div');
+      row.className = 'key-row';
+      const note = document.createElement('span');
+      note.className = 'key-label';
+      note.textContent = 'Stored AI Studio key is no longer used';
+      const remove = smallButton('Remove', 'Delete the stored legacy Gemini API key (asks first)');
+      remove.addEventListener('click', async () => {
+        const res = await window.tracker.providerRemoveKey('gemini');
+        if (res.ok) refreshKeyStatuses();
+        else setKeyStatus(status, res.error || 'Failed', 'warn');
+      });
+      row.append(note, remove);
+      block.append(head, row);
+      host.appendChild(block);
+    } else if (!hasLegacyGemini && existingLegacy) {
+      existingLegacy.remove();
+    }
   }
 
   buildApiKeyUI();
@@ -902,11 +1054,34 @@
     if (e.key === 'Escape') {
       if (!panel.hidden) panel.hidden = true;
       else closeMenu();
+      return;
+    }
+    const mod = e.ctrlKey || e.metaKey;
+    if (e.key === 'F5' || (mod && e.key.toLowerCase() === 'r')) {
+      e.preventDefault();
+      window.tracker.refresh();
+    } else if (mod && e.key === ',') {
+      e.preventDefault();
+      document.getElementById('btn-settings').click();
+    } else if (mod && e.shiftKey && e.key.toLowerCase() === 'c') {
+      e.preventDefault();
+      copyNow();
     }
   });
 
+  let tickTimer = null;
+  function syncTickTimer() {
+    if (document.hidden) {
+      if (tickTimer !== null) { clearInterval(tickTimer); tickTimer = null; }
+      return;
+    }
+    tickReadings();
+    if (tickTimer === null) tickTimer = setInterval(tickReadings, 15_000);
+  }
+  document.addEventListener('visibilitychange', syncTickTimer);
+
   loadSettingsIntoUI();
   renderClock();
-  setInterval(tickReadings, 5_000); // clock, reading freshness, reset boundaries
+  syncTickTimer(); // 15s when visible; paused completely when hidden to tray
   queueFit(); // size #app before the first snapshot lands
 })();

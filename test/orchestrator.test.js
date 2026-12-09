@@ -110,3 +110,19 @@ test('provider with no cache shows the error outright', () => {
   assert.equal(merged.a.ok, false);
   assert.equal(merged.a.error.code, 'NO_KEY');
 });
+
+
+test('provider results publish before a slower subscription completes', async () => {
+  let release;
+  const slow = new Promise((resolve) => { release = resolve; });
+  const seen = [];
+  const pending = pollAll([
+    { id: 'slow', fetchQuotas: () => slow },
+    { id: 'fast', fetchQuotas: async () => okSnap('fast') },
+  ], { retries: 0, onResult: (id) => seen.push(id) });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(seen, ['fast']);
+  release(okSnap('slow'));
+  await pending;
+  assert.deepEqual(seen, ['fast', 'slow']);
+});

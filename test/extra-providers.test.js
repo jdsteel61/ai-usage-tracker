@@ -6,7 +6,6 @@ const fs = require('fs');
 const path = require('path');
 
 const { fetchGrokQuotas, normalizeGrokKeyInfo, findCreditPair } = require('../src/main/providers/grok');
-const { fetchGeminiQuotas, normalizeGeminiKeyCheck } = require('../src/main/providers/gemini');
 const { fetchOpenRouterQuotas, normalizeOpenRouter } = require('../src/main/providers/openrouter');
 const { createRegistry } = require('../src/main/providers');
 const { sanitize } = require('../src/main/settings');
@@ -27,23 +26,25 @@ const getKey = async () => 'test-key-1234567890';
 
 // ---- registry ----
 
-test('registry includes all seven providers', () => {
+test('registry includes all seven active providers', () => {
   const ids = createRegistry().map((p) => p.id);
-  assert.deepEqual(ids, ['codex', 'claude', 'zai', 'grok', 'gemini', 'openrouter', 'muse']);
+  assert.deepEqual(ids, ['codex', 'claude', 'zai', 'grok', 'openrouter', 'muse', 'antigravity']);
 });
 
 // ---- settings schema ----
 
-test('settings: new providers default off and accept booleans', () => {
+test('settings: new providers default off, accept booleans, and drop deprecated gemini', () => {
   const def = sanitize({});
   assert.equal(def.providers.grok, false);
-  assert.equal(def.providers.gemini, false);
+  assert.equal(Object.hasOwn(def.providers, 'gemini'), false);
   assert.equal(def.providers.openrouter, false);
   assert.equal(def.providers.muse, false);
+  assert.equal(def.providers.antigravity, false);
   assert.equal(def.providers.codex, true);
-  const patched = sanitize({ providers: { grok: true, openrouter: true } });
+  const patched = sanitize({ providers: { grok: true, openrouter: true, gemini: true, antigravity: true } });
   assert.equal(patched.providers.grok, true);
-  assert.equal(patched.providers.gemini, false);
+  assert.equal(patched.providers.antigravity, true);
+  assert.equal(Object.hasOwn(patched.providers, 'gemini'), false);
 });
 
 // ---- grok ----
@@ -75,37 +76,6 @@ test('grok: transport errors map to codes', async () => {
   assert.equal(snap.error.code, 'NO_AUTH');
   const noKey = await fetchGrokQuotas({ getKey: async () => null, fetchImpl: fetch401 });
   assert.equal(noKey.error.code, 'NO_KEY');
-});
-
-// ---- gemini ----
-
-test('gemini: valid key -> ok snapshot with tier notes, no windows', () => {
-  const snap = normalizeGeminiKeyCheck(fixture('gemini-models.json'));
-  assert.equal(snap.ok, true);
-  assert.equal(snap.plan, 'AI Studio');
-  assert.equal(snap.windows.length, 0);
-  assert.ok(snap.notes.some((n) => /no usage\/quota API/.test(n)));
-  assert.ok(snap.notes.some((n) => /15 RPM/.test(n)));
-});
-
-test('gemini: rejected key -> NO_AUTH', async () => {
-  const snap = await fetchGeminiQuotas({ getKey, fetchImpl: async () => jsonRes({ error: { code: 403 } }, 403) });
-  assert.equal(snap.ok, false);
-  assert.equal(snap.error.code, 'NO_AUTH');
-});
-
-test('gemini: key travels in header, never in URL', async () => {
-  let seen = null;
-  const snap = await fetchGeminiQuotas({
-    getKey,
-    fetchImpl: async (url, opts) => {
-      seen = { url, headers: opts.headers };
-      return jsonRes(fixture('gemini-models.json'));
-    },
-  });
-  assert.equal(snap.ok, true);
-  assert.ok(!seen.url.includes('test-key'), 'key must not appear in the URL');
-  assert.equal(seen.headers['x-goog-api-key'], 'test-key-1234567890');
 });
 
 // ---- openrouter ----

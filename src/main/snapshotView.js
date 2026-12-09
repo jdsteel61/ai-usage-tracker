@@ -9,9 +9,13 @@ const { providerHasSpike, describeAlert } = require('./spikes');
 const { formatAge } = require('./format');
 const { getZaiPeakState } = require('./peak');
 const { CLAUDE_LOCAL_NOTE, CLAUDE_API_NOTE } = require('./providers/model');
+const { ANTIGRAVITY_NOTE } = require('./providers/antigravity');
 
-const TITLES = { codex: 'Codex', claude: 'Claude', zai: 'Z.ai', grok: 'Grok', gemini: 'Gemini', openrouter: 'OpenRouter', muse: 'Muse' };
-const ORDER = ['codex', 'claude', 'zai', 'grok', 'gemini', 'openrouter', 'muse'];
+const TITLES = {
+  codex: 'Codex', claude: 'Claude', zai: 'Z.ai', grok: 'Grok',
+  openrouter: 'OpenRouter', muse: 'Muse', antigravity: 'Antigravity',
+};
+const ORDER = ['codex', 'claude', 'zai', 'grok', 'openrouter', 'muse', 'antigravity'];
 
 /** Providers with a known published peak/off-peak schedule. Extending
  *  peak support to another provider is one entry here + an adapter. */
@@ -64,7 +68,8 @@ function shapeProvider(id, snap, { enabled, activeAlerts, now }) {
     fetchedAt: snap.fetchedAt,
     staleAgeLabel: snap.stale && snap.ok ? formatAge(snap.fetchedAt, now) : null,
     source: snap.source || (Array.isArray(snap.notes) && snap.notes.includes(CLAUDE_LOCAL_NOTE) ? 'claude-statusline'
-      : Array.isArray(snap.notes) && snap.notes.includes(CLAUDE_API_NOTE) ? 'claude-api' : null),
+      : Array.isArray(snap.notes) && snap.notes.includes(CLAUDE_API_NOTE) ? 'claude-api'
+        : Array.isArray(snap.notes) && snap.notes.includes(ANTIGRAVITY_NOTE) ? 'agy-cli' : null),
     error: snap.error || (snap.lastError || null),
     notes: Array.isArray(snap.notes) ? snap.notes : [],
     windows: byKind,

@@ -5,6 +5,7 @@
 const fs = require('fs');
 const { writeFileAtomic } = require('./atomicWrite');
 const { WINDOW_KINDS, CLAUDE_LOCAL_NOTE, CLAUDE_API_NOTE } = require('./providers/model');
+const { ANTIGRAVITY_NOTE } = require('./providers/antigravity');
 
 function text(value, maxLength) {
   return typeof value === 'string' ? value.slice(0, maxLength) : null;
@@ -38,13 +39,14 @@ function safeReading(id, snap) {
   const noted = (note) => Array.isArray(snap.notes) && snap.notes.includes(note);
   const api = snap.source === 'claude-api' || noted(CLAUDE_API_NOTE);
   const local = !api && (snap.source === 'claude-statusline' || noted(CLAUDE_LOCAL_NOTE));
+  const agy = !api && !local && (snap.source === 'agy-cli' || noted(ANTIGRAVITY_NOTE));
   return {
     providerId: id,
     ok: true,
     plan: text(snap.plan, 40),
     windows,
-    notes: local ? [CLAUDE_LOCAL_NOTE] : api ? [CLAUDE_API_NOTE] : [],
-    ...(local ? { source: 'claude-statusline' } : api ? { source: 'claude-api' } : {}),
+    notes: local ? [CLAUDE_LOCAL_NOTE] : api ? [CLAUDE_API_NOTE] : agy ? [ANTIGRAVITY_NOTE] : [],
+    ...(local ? { source: 'claude-statusline' } : api ? { source: 'claude-api' } : agy ? { source: 'agy-cli' } : {}),
     fetchedAt: snap.fetchedAt,
     stale: true,
   };

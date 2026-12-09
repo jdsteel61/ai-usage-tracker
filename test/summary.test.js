@@ -212,3 +212,37 @@ test('summary: Claude model-specific weekly limits appear in the line and hover 
   const plain = buildUsageSummary(snap([{ ...p, extras: [] }]), { now: NOW });
   assert.ok(!plain.includes('week 0%'));
 });
+
+
+test('reading state: loading ends in a visible failure while retaining cached data', () => {
+  const p = { id: 'muse', ok: true, fetchedAt: NOW, stale: true,
+    error: { code: 'TIMEOUT', message: 'Muse host timed out' }, windows: {} };
+  assert.equal(readingStatus({ ...p, loading: true }, { now: NOW }).label, 'loading');
+  const finished = readingStatus(p, { now: NOW });
+  assert.equal(finished.state, 'cached');
+  assert.equal(finished.label, 'update failed');
+  assert.match(finished.detail, /Muse host timed out/);
+});
+
+test('summary: Antigravity includes secondary model groups and CLI source without false does-not-reset', () => {
+  const p = {
+    id: 'antigravity', title: 'Antigravity', enabled: true, ok: true, plan: 'Gemini', stale: false,
+    fetchedAt: NOW, source: 'agy-cli',
+    windows: {
+      session: { label: '5 hr', usedPercent: 3, resetsAt: '2026-09-22T12:40:00Z', periodSeconds: 18000 },
+      weekly: { label: 'Week', usedPercent: 1, resetsAt: '2026-09-28T15:00:00Z', periodSeconds: 604800 },
+    },
+    extras: [
+      { id: 'antigravity:group:3p-5h', kind: 'other', label: 'Claude/GPT 5 hr', usedPercent: 0, resetsAt: null, periodSeconds: 18000 },
+      { id: 'antigravity:group:3p-weekly', kind: 'other', label: 'Claude/GPT Week', usedPercent: 16, resetsAt: '2026-09-27T10:00:00Z', periodSeconds: 604800 },
+    ],
+    notes: ['From Antigravity CLI (agy)'],
+  };
+  const text = buildUsageSummary(snap([p]), { now: NOW });
+  assert.match(text, /Antigravity \(Gemini\): 5 hr 3%/);
+  assert.match(text, /; Claude\/GPT 5 hr 0%; Claude\/GPT Week 16% \(resets Sun /);
+  assert.doesNotMatch(text, /does not reset/);
+  const status = readingStatus(p, { now: NOW });
+  assert.match(status.detail, /Source: Antigravity CLI \(agy usage\)/);
+  assert.match(status.detail, /Other model groups:\n {2}Claude\/GPT 5 hr 0% used\n {2}Claude\/GPT Week 16% used \(resets /);
+});

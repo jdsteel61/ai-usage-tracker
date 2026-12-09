@@ -10,7 +10,7 @@ const path = require('path');
 const { installCapture, restoreCapture, usagePath } = require('./claudeStatusline');
 const { watchClaudeUsage } = require('./claudeWatcher');
 const { ClaudeApiBudget } = require('./claudeApiBudget');
-const { fetchClaudeQuotas, verifyClaudeAccount } = require('./providers/claude');
+const { fetchClaudeQuotas, verifyClaudeAccount, API_TOPUP_AFTER_MS } = require('./providers/claude');
 const { reconcileClaudeReadings, orderByObservationAge } = require('./claudeMerge');
 const { canonicalCredentialPath, resolveCredentialFile, samePath } = require('./claudeCredentials');
 const { readSavedIdentity } = require('./claudeIdentity');
@@ -44,6 +44,12 @@ const screenshotDir = (() => {
 // requested, because the lock is keyed by the userData path.
 if (process.env.AITRACKER_USERDATA) {
   try { app.setPath('userData', process.env.AITRACKER_USERDATA); } catch { /* fall through */ }
+}
+
+// Flat compact tray panel: software rendering drops the Chromium GPU process
+// (~100 MB RAM and compositor wakeups) with no visual downside.
+if (typeof app.disableHardwareAcceleration === 'function') {
+  app.disableHardwareAcceleration();
 }
 
 // Single-instance guard: a second launch reveals the existing window.
@@ -127,6 +133,7 @@ async function readClaudeAccount(id, configDir, signal, force = false) {
   const snap = await fetchClaudeQuotas({
     configDir, profileId: id, signal, budget: claudeBudget, previous: lastMerged[id], force,
     apiTopUp: claudeApiAllowed(id, configDir),
+    tokenRefresh: settings.get().claudeRenewLogin[id] === true,
   });
   return { ...snap, providerId: id };
 }
@@ -155,7 +162,7 @@ function scheduleClaudeRetry(retryAt) {
 }
 
 /** Returns { <id>: snapshot } for every enabled account, or null when canceled. */
-function refreshClaudeAccounts(signal, force = false) {
+function refreshClaudeAccounts(signal, force = false, onResult) {
   const run = claudeChain.then(async () => {
     const s = settings.get();
     if (!s.providers.claude) { scheduleClaudeRetry(null); return {}; }
@@ -164,10 +171,21 @@ function refreshClaudeAccounts(signal, force = false) {
     const accounts = claudeAccounts(s);
     const byId = new Map(accounts.map((account) => [account.id, account]));
     for (const id of orderByObservationAge(accounts.map((a) => a.id), lastMerged, (x) => (claudeBudget ? claudeBudget.lastAttempt(x) : -Infinity))) {
-      const snap = await readClaudeAccount(id, byId.get(id).configDir, signal, force);
+      loadingProviders.add(id);
+      broadcast(lastMerged, Date.now());
+      let snap;
+      try {
+        snap = await readClaudeAccount(id, byId.get(id).configDir, signal, force);
+      } finally {
+        loadingProviders.delete(id);
+        if (!snap || signal?.aborted) broadcast(lastMerged, Date.now());
+      }
       if (signal && signal.aborted) return null;
       fresh[id] = snap;
-      const at = nextTopUpTime(snap);
+      if (onResult) onResult(id, snap);
+      else applyFreshReadings({ [id]: snap });
+      const at = nextTopUpTime(snap) ?? (s.claudeApiTopUp[id] && snap.ok && Number.isFinite(snap.fetchedAt)
+        ? Math.max(Date.now() + 60_000, snap.fetchedAt + API_TOPUP_AFTER_MS + 1) : null);
       if (at !== null && (retryAt === null || at < retryAt)) retryAt = at;
     }
     scheduleClaudeRetry(retryAt);
@@ -292,6 +310,11 @@ function createWindow() {
   });
   mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   mainWindow.once('ready-to-show', () => { mainWindow.show(); });
+  mainWindow.on('show', () => {
+    if (lastSnapshot && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('snapshot', lastSnapshot);
+    }
+  });
   mainWindow.on('close', (e) => {
     // Close hides to tray; Quit comes from the tray menu.
     if (!app.isQuitting) { e.preventDefault(); mainWindow.hide(); }
@@ -347,19 +370,39 @@ function createTray() {
   rebuildTrayMenu();
 }
 
-function rebuildTrayMenu(fill = 0) {
+let lastTrayFill = 0;
+let lastTrayBucket = -1;
+let lastTrayMenuKey = '';
+let lastTrayTip = '';
+
+function trayBarColor(fill) {
+  if (fill >= 0.9) return [220, 38, 38];   // critical red
+  if (fill >= 0.7) return [245, 158, 11];  // warning amber
+  return [70, 130, 240];                   // normal blue
+}
+
+function rebuildTrayMenu(fill = lastTrayFill) {
+  lastTrayFill = fill;
   if (!tray) return;
   const s = settings.get();
-  tray.setImage(nativeImage.createFromBuffer(drawGauge(16, fill), { scaleFactor: 1 }));
-  tray.setContextMenu(Menu.buildFromTemplate([
-    { label: 'Show / Hide', click: () => { if (mainWindow && mainWindow.isVisible()) mainWindow.hide(); else showMainWindow(); } },
-    { label: 'Refresh now', click: () => { requestManualRefresh(); } },
-    { type: 'separator' },
-    { label: 'Always on top', type: 'checkbox', checked: s.alwaysOnTop, click: (item) => ipcMain.emit('set-always-on-top', {}, item.checked) },
-    { label: 'Launch at login', type: 'checkbox', checked: s.launchAtLogin, click: (item) => setLaunchAtLogin(item.checked) },
-    { type: 'separator' },
-    { label: 'Quit', click: () => { app.isQuitting = true; tray.destroy(); app.quit(); } },
-  ]));
+  const bucket = Math.round(Math.max(0, Math.min(1, fill)) * 100);
+  if (bucket !== lastTrayBucket) {
+    lastTrayBucket = bucket;
+    tray.setImage(nativeImage.createFromBuffer(drawGauge(16, fill, { bar: trayBarColor(fill) }), { scaleFactor: 1 }));
+  }
+  const menuKey = `${!!s.alwaysOnTop}:${!!s.launchAtLogin}`;
+  if (menuKey !== lastTrayMenuKey) {
+    lastTrayMenuKey = menuKey;
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: 'Show / Hide', click: () => { if (mainWindow && mainWindow.isVisible()) mainWindow.hide(); else showMainWindow(); } },
+      { label: 'Refresh now', click: () => { requestManualRefresh(); } },
+      { type: 'separator' },
+      { label: 'Always on top', type: 'checkbox', checked: s.alwaysOnTop, click: (item) => ipcMain.emit('set-always-on-top', {}, item.checked) },
+      { label: 'Launch at login', type: 'checkbox', checked: s.launchAtLogin, click: (item) => setLaunchAtLogin(item.checked) },
+      { type: 'separator' },
+      { label: 'Quit', click: () => { app.isQuitting = true; tray.destroy(); app.quit(); } },
+    ]));
+  }
 }
 
 // ---------------------------------------------------------------- polling
@@ -368,6 +411,21 @@ function rebuildTrayMenu(fill = 0) {
 // the Claude API for fresh usage regardless of how recent the cached reading
 // is, and lets Muse run one tiny prompt so its host can report real usage.
 let manualRefreshPending = false;
+const loadingProviders = new Set();
+let lastMusePromptAt = 0;
+let lastOtherQuotaMovementAt = 0;
+const MUSE_AUTO_INTERVAL_MS = 60 * 60_000;
+
+function museAutoRefreshDue(now = Date.now()) {
+  if (!settings.get().museAutoRefresh || !lastOtherQuotaMovementAt
+    || now - lastOtherQuotaMovementAt > MUSE_AUTO_INTERVAL_MS) return false;
+  const previous = lastMerged.muse;
+  if (now - Math.max(lastMusePromptAt, previous?.fetchedAt || 0) < MUSE_AUTO_INTERVAL_MS) return false;
+  // Either subscription window can prevent a prompt. Unknown reset times
+  // remain paused until a manual check supplies a usable reading.
+  return !(previous?.windows || []).some((w) => w.usedPercent >= 100
+    && (!Number.isFinite(Date.parse(w.resetsAt)) || Date.parse(w.resetsAt) > now));
+}
 
 function requestManualRefresh() {
   manualRefreshPending = true;
@@ -412,22 +470,41 @@ async function pollProvidersOnce(signal) {
       baseUrl: s.zaiBaseUrl,
     },
     grokDeps: { getKey: getKeyFor('ai-usage-tracker:grok-api-key') },
-    geminiDeps: { getKey: getKeyFor('ai-usage-tracker:gemini-api-key') },
     openrouterDeps: { getKey: getKeyFor('ai-usage-tracker:openrouter-api-key') },
   }).filter((p) => enabled.includes(p.id));
 
-  // A manual refresh also lets Muse run one tiny prompt so its host can
-  // report real usage (see providers/muse.js); that turn is the only poll
-  // allowed to take longer than the default provider timeout.
-  const fresh = await pollAll(registry, { signal, force, timeoutMs: force ? 90_000 : undefined });
-  if (signal && signal.aborted) return;
-  // Claude is read after the network polls and merges with the stored reading,
-  // so a poll can never replace newer watcher data with an older result.
-  for (const id of claudeIds) delete fresh[id];
-  const claude = await refreshClaudeAccounts(signal, forceClaude);
-  if (!claude || (signal && signal.aborted)) return;
-  Object.assign(fresh, claude);
-  applyFreshReadings(fresh);
+  const ids = [...registry.map((p) => p.id), ...(s.providers.claude ? claudeIds : [])];
+  for (const id of ids) if (id !== 'muse') loadingProviders.add(id);
+  broadcast(lastMerged, Date.now());
+  const complete = (id, snap) => {
+    loadingProviders.delete(id);
+    if (!signal?.aborted) applyFreshReadings({ [id]: snap });
+  };
+  try {
+    // Check other subscriptions first so this round's quota movement can
+    // qualify Muse for an automatic prompt. Publish each result immediately.
+    await Promise.all([
+      pollAll(registry.filter((p) => p.id !== 'muse'), { signal, onResult: complete }).then((fresh) => {
+        for (const [id, snap] of Object.entries(fresh)) {
+          if (loadingProviders.has(id)) complete(id, snap);
+        }
+      }),
+      refreshClaudeAccounts(signal, forceClaude, complete),
+    ]);
+    const muse = registry.find((p) => p.id === 'muse');
+    if (muse && !signal?.aborted && (force || museAutoRefreshDue())) {
+      lastMusePromptAt = Date.now();
+      loadingProviders.add('muse');
+      broadcast(lastMerged, Date.now());
+      // Never retry a quota-consuming prompt automatically within this hour.
+      await pollAll([{ ...muse, timeoutMs: 90_000,
+        fetchQuotas: (deps) => muse.fetchQuotas({ ...deps, force: true }),
+      }], { signal, retries: 0, onResult: complete });
+    }
+  } finally {
+    for (const id of ids) loadingProviders.delete(id);
+    broadcast(lastMerged, Date.now());
+  }
 }
 
 function applyFreshReadings(freshInput) {
@@ -453,6 +530,19 @@ function applyFreshReadings(freshInput) {
     }
   }
   const previousMerged = lastMerged;
+  const observedNow = Date.now();
+  for (const [id, snap] of Object.entries(fresh)) {
+    const previous = previousMerged[id];
+    if (id === 'muse' || !snap.ok || snap.stale || !previous?.ok
+      || !(snap.fetchedAt > previous.fetchedAt)
+      || observedNow - snap.fetchedAt > MUSE_AUTO_INTERVAL_MS) continue;
+    const moved = (snap.windows || []).some((w) => {
+      if (!['session', 'weekly'].includes(w.kind) || Date.parse(w.resetsAt) <= observedNow) return false;
+      const old = (previous.windows || []).find((v) => v.kind === w.kind && v.resetsAt === w.resetsAt);
+      return old && Number.isFinite(old.usedPercent) && Number.isFinite(w.usedPercent) && w.usedPercent > old.usedPercent;
+    });
+    if (moved) lastOtherQuotaMovementAt = observedNow;
+  }
   const merged = { ...lastMerged, ...mergeWithCache(fresh, lastMerged) };
   lastMerged = merged;
   if (Object.values(fresh).some((snap) => snap && snap.ok)) {
@@ -518,7 +608,9 @@ function broadcast(merged, now) {
     view = shapeSnapshot({}, { settings: s, activeAlerts: {}, now });
   }
   lastSnapshot = view;
-  if (mainWindow && !mainWindow.isDestroyed()) {
+  for (const provider of view.providers) provider.loading = loadingProviders.has(provider.id);
+  view.refreshing = loadingProviders.size > 0;
+  if (mainWindow && !mainWindow.isDestroyed() && (mainWindow.isVisible() || screenshotDir || process.env.AITRACKER_SELFTEST)) {
     mainWindow.webContents.send('snapshot', lastSnapshot);
     log.debug('broadcast', `snapshot sent (${view.providers.map((p) => `${p.id}:${p.ok ? 'ok' : 'err'}`).join(', ')})`);
   }
@@ -533,18 +625,32 @@ function updateTrayFromSnapshot(snapshot) {
       const w = p.windows[kind];
       if (w && Number.isFinite(w.usedPercent) && !(Date.parse(w.resetsAt) <= snapshot.now)) max = Math.max(max, w.usedPercent);
     }
+    for (const extra of p.extras || []) {
+      if (extra && typeof extra.id === 'string' && extra.id.startsWith('antigravity:group:')
+          && Number.isFinite(extra.usedPercent) && !(Date.parse(extra.resetsAt) <= snapshot.now)) {
+        max = Math.max(max, extra.usedPercent);
+      }
+    }
   }
   const fill = max / 100;
   rebuildTrayMenu(fill);
   if (tray) {
     const parts = snapshot.providers.filter((p) => p.ok && p.enabled !== false).map((p) => {
+      const hasSession = !!p.windows?.session;
+      const hasWeekly = !!p.windows?.weekly;
+      if (!hasSession && !hasWeekly) return `${p.title}: ${p.plan || 'ok'}`;
       const percent = (window) => window && Number.isFinite(window.usedPercent)
         && !(Date.parse(window.resetsAt) <= snapshot.now) ? `${Math.round(window.usedPercent)}%` : 'unknown';
       const s = percent(p.windows.session);
       const w = percent(p.windows.weekly);
+      if (!hasSession) return `${p.title}: ${w}`;
       return `${p.title}: ${s} / ${w}`;
     });
-    tray.setToolTip(parts.length ? `AI Usage\n${parts.join('\n')}` : 'AI Usage Tracker');
+    const tip = parts.length ? `AI Usage\n${parts.join('\n')}` : 'AI Usage Tracker';
+    if (tip !== lastTrayTip) {
+      lastTrayTip = tip;
+      tray.setToolTip(tip);
+    }
   }
 }
 
@@ -580,7 +686,7 @@ function registerIpc() {
       // Profile folders, API top-up approval and issued ids change only through
       // their own confirmed requests, never through this generic channel.
       const allowed = { ...partials };
-      for (const key of ['claudeApiTopUp', 'claudeApiApproval', 'usedProfileIds', 'claudeProfiles', 'codexProfiles']) delete allowed[key];
+      for (const key of ['claudeApiTopUp', 'claudeRenewLogin', 'claudeApiApproval', 'usedProfileIds', 'claudeProfiles', 'codexProfiles']) delete allowed[key];
       next = settings.patch(allowed);
       if (next.theme !== before.theme) nativeTheme.themeSource = next.theme;
       if (next.alwaysOnTop !== before.alwaysOnTop && mainWindow && !mainWindow.isDestroyed()) {
@@ -592,6 +698,13 @@ function registerIpc() {
       configureClaudeWatcher();
       if (next.launchAtLogin !== before.launchAtLogin) {
         applyLoginItemSettings();
+      }
+      const newlyEnabled = Object.keys(next.providers).some(
+        (id) => id !== 'claude' && next.providers[id] === true && before.providers[id] === false,
+      );
+      const zaiUrlChanged = next.providers.zai && next.zaiBaseUrl !== before.zaiBaseUrl;
+      if (!IS_DEMO && scheduler && (newlyEnabled || zaiUrlChanged)) {
+        scheduler.refreshNow();
       }
     } catch (cause) {
       log.error('settings', `patch failed: ${cause.message}`);
@@ -695,7 +808,7 @@ Credentials file: ${credentialPath}
 
 Clicking Verify account also sends this login to https://api.anthropic.com/api/oauth/profile to check its account email and subscription identity. Verification uses the same rate budget and is kept only for this tracker session.
 
-Only when this account's local reading is missing or older than 25 minutes, the tracker reads the access token from .credentials.json in that folder and sends it to https://api.anthropic.com/api/oauth/usage to fetch usage percentages. It never writes or refreshes credentials, sends prompts, or uses model quota. That endpoint rate-limits aggressively, so calls are budgeted: at least 10 minutes per account, staggered across accounts, and backed off for hours after HTTP 429 or a sign-in rejection. This approval applies only to the credentials file shown above: if that folder later resolves elsewhere, it is cleared. Turn this off at any time in Settings.`,
+Only when this account's local reading is missing or older than 10 minutes, the tracker reads the access token from .credentials.json in that folder and sends it to https://api.anthropic.com/api/oauth/usage to fetch usage percentages. It never writes or refreshes credentials, sends prompts, or uses model quota. That endpoint rate-limits aggressively, so calls are budgeted: at least 10 minutes per account, staggered across accounts, and backed off for hours after HTTP 429 or a sign-in rejection. This approval applies only to the credentials file shown above: if that folder later resolves elsewhere, it is cleared. Turn this off at any time in Settings.`,
       });
       if (confirmation.response !== 1) return { ok: false, canceled: true };
     }
@@ -708,6 +821,26 @@ Only when this account's local reading is missing or older than 25 minutes, the 
         .catch((cause) => log.warn('claude-api', cause.message));
     }
     return { ok: true, settings: { ...next } };
+  });
+
+  ipcMain.handle('claude:setTokenRefresh', async (_e, id, enabled) => {
+    if (IS_DEMO) return { ok: false, error: 'Claude token refresh is disabled in demo mode' };
+    const account = claudeAccounts().find((a) => a.id === id);
+    if (!account) return { ok: false, error: 'Unknown Claude profile' };
+    if (enabled && !claudeApiAllowed(id, account.configDir)) return { ok: false, error: 'Enable API top-up for this profile first' };
+    if (enabled) {
+      const confirmation = await dialog.showMessageBox(mainWindow, {
+        type: 'warning', buttons: ['Cancel', 'Enable token refresh'], defaultId: 0, cancelId: 0,
+        message: 'Let the tracker renew this Claude login?',
+        detail: `Credentials file: ${canonicalCredentialPath(account.configDir)}
+
+When the saved access token has expired, the tracker sends this profile's refresh token to Claude's token endpoint (https://platform.claude.com/v1/oauth/token) and saves the new tokens back into .credentials.json, changing only the token fields. This is what Claude Code itself does, so this PC stays signed in without you opening Claude Code. Claude rotates the refresh token, so if saving ever failed you would need to sign in again. If Claude Code renews the login first, the tracker leaves its file alone. Uses no model quota. Turn this off at any time in Settings.`,
+      });
+      if (confirmation.response !== 1) return { ok: false, canceled: true };
+    }
+    const current = { ...settings.get().claudeRenewLogin };
+    if (enabled) current[id] = true; else delete current[id];
+    return { ok: true, settings: { ...settings.patch({ claudeRenewLogin: current }) } };
   });
 
   ipcMain.handle('claude:verifyAccount', async (_e, id) => {
@@ -766,17 +899,20 @@ Only when this account's local reading is missing or older than 25 minutes, the 
   const KEY_TARGETS = {
     zai: credentials.TARGET,
     grok: 'ai-usage-tracker:grok-api-key',
-    gemini: 'ai-usage-tracker:gemini-api-key',
     openrouter: 'ai-usage-tracker:openrouter-api-key',
   };
-  const KEY_LABELS = { zai: 'Z.ai', grok: 'Grok (xAI)', gemini: 'Gemini', openrouter: 'OpenRouter' };
+  // Retired key targets remain inspectable/removable so existing users can clean up old keys.
+  const LEGACY_KEY_TARGETS = {
+    gemini: 'ai-usage-tracker:gemini-api-key',
+  };
+  const KEY_LABELS = { zai: 'Z.ai', grok: 'Grok (xAI)', gemini: 'Gemini (deprecated)', openrouter: 'OpenRouter' };
   const TEST_FETCHERS = {
     zai: (key) => require('./providers/zai').fetchZaiQuotas({ getKey: async () => key, baseUrl: settings.get().zaiBaseUrl }),
     grok: (key) => require('./providers/grok').fetchGrokQuotas({ getKey: async () => key }),
-    gemini: (key) => require('./providers/gemini').fetchGeminiQuotas({ getKey: async () => key }),
     openrouter: (key) => require('./providers/openrouter').fetchOpenRouterQuotas({ getKey: async () => key }),
   };
   const keyTarget = (id) => KEY_TARGETS[id] || null;
+  const removableKeyTarget = (id) => KEY_TARGETS[id] || LEGACY_KEY_TARGETS[id] || null;
 
   const confirm = async (verb, label) => (await dialog.showMessageBox(mainWindow, {
     type: 'question',
@@ -790,8 +926,9 @@ Only when this account's local reading is missing or older than 25 minutes, the 
 
   async function providerKeyExists(id) {
     if (IS_DEMO) return false;
-    if (!keyTarget(id)) return null;
-    try { return await credentials.secretExists({ target: keyTarget(id) }); } catch (cause) {
+    const target = removableKeyTarget(id);
+    if (!target) return null;
+    try { return await credentials.secretExists({ target }); } catch (cause) {
       log.error('credmgr', `exists check failed: ${cause.message}`);
       return null;
     }
@@ -832,10 +969,11 @@ Only when this account's local reading is missing or older than 25 minutes, the 
   async function providerRemoveKey(id) {
     if (IS_DEMO) return { ok: false, error: 'API key actions are disabled in demo mode' };
     const label = KEY_LABELS[id];
-    if (!label || !keyTarget(id)) return { ok: false, error: 'Unknown provider' };
+    const target = removableKeyTarget(id);
+    if (!label || !target) return { ok: false, error: 'Unknown provider' };
     if (!(await confirm('Remove', label))) return { ok: false, error: 'Cancelled' };
     try {
-      await credentials.deleteSecret({ target: keyTarget(id) });
+      await credentials.deleteSecret({ target });
       log.info('credmgr', `${id} key removed`);
       return { ok: true };
     } catch (cause) {
@@ -857,8 +995,10 @@ Only when this account's local reading is missing or older than 25 minutes, the 
   ipcMain.on('refresh', () => {
     log.debug('ipc', 'refresh requested');
     if (scheduler) {
+      const prev = manualRefreshPending;
       manualRefreshPending = true;
       const fired = scheduler.refreshNow();
+      if (!fired && !scheduler.inFlight) manualRefreshPending = prev;
       log.debug('ipc', `refreshNow fired: ${fired} (inFlight=${scheduler.inFlight}, queued=${scheduler.manualQueued})`);
     }
   });

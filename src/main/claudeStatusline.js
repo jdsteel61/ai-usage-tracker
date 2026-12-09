@@ -9,6 +9,20 @@ function usagePath(configDir = path.join(os.homedir(), '.claude')) {
   return path.join(configDir, 'ai-usage-tracker', 'usage.json');
 }
 
+/** The config folder whose usage this status-line run reports. A collector can
+ * run for another profile's session: a session started in the home folder loads
+ * ~/.claude/settings.json as its project settings, so its status line runs the
+ * default profile's collector. Claude Code passes its CLAUDE_CONFIG_DIR (unset:
+ * ~/.claude) to the status line, and the reading belongs there. Null when that
+ * folder does not exist, so nothing is written for an unknown profile. */
+function captureDir(installedDir, env = process.env) {
+  const raw = typeof env.CLAUDE_CONFIG_DIR === 'string' ? env.CLAUDE_CONFIG_DIR.trim() : '';
+  const session = path.resolve(raw || path.join(os.homedir(), '.claude'));
+  const key = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+  if (key(session) === key(installedDir)) return installedDir;
+  try { return fs.statSync(session).isDirectory() ? session : null; } catch { return null; }
+}
+
 /** Persist only subscription usage fields, never the full status-line input. */
 function captureUsage(input, configDir, now = Date.now()) {
   const filePath = usagePath(configDir);
@@ -123,4 +137,4 @@ function restoreCapture(configDir) {
   return { ok: true, alreadyDisabled: false };
 }
 
-module.exports = { captureUsage, usagePath, installCapture, restoreCapture };
+module.exports = { captureUsage, captureDir, usagePath, installCapture, restoreCapture };

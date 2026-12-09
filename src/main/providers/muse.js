@@ -119,6 +119,35 @@ function normalizeMuseUsage(result, now = Date.now()) {
   };
 }
 
+/**
+ * Fold a quota-exhausted turn (`turn/completed` with `error.quota`) into the
+ * usage snapshot: the window that matches the provider's reset instant (or,
+ * absent a match, a session/weekly window chosen by how far away that reset
+ * is) is reported full. Pure; `snap` may be a NO_DATA error snapshot.
+ */
+function applyQuotaExhausted(snap, quota, now = Date.now()) {
+  const resetsAtMs = Number(quota && quota.resetsAtMs);
+  const resetsAt = msToIso(resetsAtMs);
+  if (!resetsAt || resetsAtMs <= now) return snap;
+  const base = snap.ok ? snap : okSnapshot('muse', { plan: null, windows: [], notes: ['From Muse local host'], fetchedAt: now });
+  const windows = base.windows.map((w) => ({ ...w }));
+  let hit = windows.find((w) => Math.abs(Date.parse(w.resetsAt) - resetsAtMs) < 5 * 60_000);
+  if (!hit) {
+    const kind = resetsAtMs - now > 6 * 3600_000 ? 'weekly' : 'session';
+    hit = windows.find((w) => w.kind === kind);
+    if (!hit) {
+      hit = kind === 'weekly'
+        ? { id: 'muse:weekly', kind, label: 'Week', periodSeconds: 7 * 24 * 3600 }
+        : { id: 'muse:window', kind, label: windowLabel(kind, 300), periodSeconds: 5 * 3600 };
+      windows.push(hit);
+    }
+  }
+  hit.usedPercent = 100;
+  hit.resetsAt = resetsAt;
+  return { ...base, windows, fetchedAt: now, source: 'muse-serve', stale: false,
+    notes: [...(base.notes || []), 'Muse reported out of usage'] };
+}
+
 /** `muse-bin-1.4.11-R6667.1.exe` -> `1.4.11-R6667.1`; null otherwise. */
 function parseMuseBinName(name) {
   if (typeof name !== 'string') return null;
@@ -200,11 +229,11 @@ function resolveMuseTarget(env = process.env, deps = {}) {
  * usage/read, normalize. By default this starts no session and runs no
  * turn, so it makes no model call, and a fresh host reports NO_DATA.
  *
- * With `deps.force` (the user pressed Refresh), the host first runs ONE
+ * With `deps.force` (manual refresh or opted-in automatic refresh), the host first runs ONE
  * tiny prompt ("Reply only: OK", reasoning effort none, memory-only
  * session in a temp workspace) so the provider's usage frame reaches this
  * host, then reads usage. That is the only inference the tracker ever
- * makes, and only on an explicit user refresh. `deps` is injectable for
+ * makes, on manual refresh or opted-in automatic refresh. `deps` is injectable for
  * tests: { spawnImpl, target, force, prompt, workspaceRoot }.
  */
 async function fetchMuseQuotas(deps = {}) {
@@ -292,6 +321,7 @@ async function fetchMuseQuotas(deps = {}) {
       fail(noAuth ? 'NO_AUTH' : 'RPC', msgText);
     };
     let usageRequested = false;
+    let quotaExhausted = null; // QuotaDetail from a failed tiny-prompt turn
     const readUsage = (id) => {
       if (usageRequested) return;
       usageRequested = true;
@@ -339,11 +369,20 @@ async function fetchMuseQuotas(deps = {}) {
         return; // turn accepted; completion arrives as a notification
       }
       if (message.id === (force ? 3 : 1)) {
-        if (message.error) { rpcFail(message.error); return; }
-        finish(normalizeMuseUsage(message.result || {}));
+        if (message.error) {
+          if (quotaExhausted) { finish(applyQuotaExhausted(errorSnapshot('muse', 'NO_DATA', NO_DATA_MESSAGE), quotaExhausted)); return; }
+          rpcFail(message.error); return;
+        }
+        const snap = normalizeMuseUsage(message.result || {});
+        finish(quotaExhausted ? applyQuotaExhausted(snap, quotaExhausted) : snap);
         return;
       }
-      if (force && (message.method === 'turn/completed' || message.method === 'usage/changed')) {
+      if (force && message.method === 'turn/completed') {
+        const error = message.params && message.params.error;
+        if (error && error.quota) quotaExhausted = error.quota;
+        else if (error && error.kind === 'authRequired') { fail('NO_AUTH', 'Muse sign-in needed'); return; }
+        readUsage(3);
+      } else if (force && message.method === 'usage/changed') {
         readUsage(3);
       }
     });
@@ -362,6 +401,6 @@ async function fetchMuseQuotas(deps = {}) {
 }
 
 module.exports = {
-  fetchMuseQuotas, normalizeMuseUsage, resolveMuseTarget, resolveMuseCommand,
+  fetchMuseQuotas, normalizeMuseUsage, applyQuotaExhausted, resolveMuseTarget, resolveMuseCommand,
   findInstalledMuseExe, parseMuseBinName, NO_DATA_MESSAGE, TINY_PROMPT, uuidv7,
 };

@@ -28,7 +28,8 @@ function staleLimit(snap) { return isApiReading(snap) ? API_STALE_MS : LOCAL_STA
 /** `snaps` in ascending priority: on equal observation times the later one wins.
  * Returns one of the inputs when it already holds every chosen window, so
  * unchanged readings keep their identity; otherwise a combined snapshot whose
- * fetchedAt is its oldest window's observation. Null when none is usable. */
+ * fetchedAt is its oldest current window's observation (expired windows count
+ * only when every window has expired). Null when none is usable. */
 function mergeClaudeReadings(snaps, now = Date.now()) {
   const usable = snaps.filter((s) => s && s.ok && Array.isArray(s.windows));
   const chosen = [];
@@ -64,8 +65,13 @@ function mergeClaudeReadings(snaps, now = Date.now()) {
     const [only] = owners;
     if (only.windows.filter((w) => w && (KINDS.includes(w.kind) || isModelWindow(w))).length === chosen.length) return only;
   }
-  const oldest = core.reduce((a, b) => (b.at < a.at ? b : a));
-  const newest = core.reduce((a, b) => (b.at > a.at ? b : a));
+  // A window whose reset has passed is kept for display ("ended"), but it must
+  // not set freshness: an idle 5-hour window can stay expired for days while
+  // weekly keeps updating, and would otherwise pin the reading as stale.
+  const live = core.filter((c) => Date.parse(c.w.resetsAt) > now);
+  const pool = live.length ? live : core;
+  const oldest = pool.reduce((a, b) => (b.at < a.at ? b : a));
+  const newest = pool.reduce((a, b) => (b.at > a.at ? b : a));
   const base = oldest.snap;
   return {
     ...base,
